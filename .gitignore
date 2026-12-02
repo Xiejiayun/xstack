@@ -1,0 +1,8 @@
+# Isolated git worktrees created by worktree-pr-flow
+.worktrees/
+
+# Local-only directory links (junctions on Windows, symlinks on macOS/Linux)
+# pointing to the canonical root skills/ directory for Codex & GitHub Copilot.
+# Created by scripts/setup-skills.ps1 or scripts/setup-skills.sh.
+.agents/skills
+.github/skills
