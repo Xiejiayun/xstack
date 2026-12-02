@@ -2,6 +2,37 @@
 
 Personal engineering toolkit and reusable Agent Skills (compatible with **Antigravity**, **OpenAI Codex**, and **GitHub Copilot**).
 
+## Installation
+
+Install directly via the [Skills CLI](https://skills.sh/) (`npx skills`) — works across **Antigravity**, **OpenAI Codex**, **GitHub Copilot**, and other Agent Skills–compatible tools:
+
+```bash
+# Install all skills globally (interactive agent selection)
+npx skills add Xiejiayun/xstack -g
+
+# Non-interactive global install for all detected agents
+npx skills add Xiejiayun/xstack -g -y
+
+# Install a specific skill globally
+npx skills add Xiejiayun/xstack --skill worktree-pr-flow -g
+
+# Install into the current project only
+npx skills add Xiejiayun/xstack
+```
+
+### Managing Installed Skills
+
+```bash
+# List available skills in this repository
+npx skills add Xiejiayun/xstack --list
+
+# Update globally installed skills to the latest version
+npx skills update -g
+
+# Remove a globally installed skill
+npx skills remove worktree-pr-flow -g
+```
+
 ## Structure
 
 ```text
