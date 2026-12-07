@@ -1,4 +1,4 @@
-# Isolated git worktrees created by worktree-pr-flow
+# Isolated git worktrees created by worktree-autopilot
 .worktrees/
 
 # Local-only directory links (junctions on Windows, symlinks on macOS/Linux)
