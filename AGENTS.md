@@ -10,6 +10,6 @@ This repository stores all Agent Skills (following the open `SKILL.md` standard)
 
 ## Available Skills
 
-- `skills/worktree-pr-flow/SKILL.md`: Isolated feature development workflow — fetches latest `main`, creates a Git worktree under `.worktrees/`, implements and verifies changes in isolation, opens a GitHub PR, waits for CI checks and squash-merges into `main`, cleans up the worktree and branch, and safely syncs/switches back to `main`.
+- `skills/worktree-autopilot/SKILL.md`: Autonomous isolated feature delivery — fetches latest `main`, creates a Git worktree under `.worktrees/`, implements and verifies changes in isolation, proactively rebases and resolves merge conflicts, opens a GitHub PR, waits for CI checks and squash-merges into `main`, cleans up the worktree and branch, and safely syncs/switches back to `main`.
 
-When the user asks to develop an independent feature/fix via worktree + PR + auto-merge + cleanup (or mentions `worktree-pr-flow`), read and follow `skills/worktree-pr-flow/SKILL.md`.
+When the user asks to develop an independent feature/fix via worktree + PR + auto-merge + cleanup (or mentions `worktree-autopilot`), read and follow `skills/worktree-autopilot/SKILL.md`.

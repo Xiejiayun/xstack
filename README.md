@@ -14,7 +14,7 @@ npx skills add Xiejiayun/xstack -g
 npx skills add Xiejiayun/xstack -g -y
 
 # Install a specific skill globally
-npx skills add Xiejiayun/xstack --skill worktree-pr-flow -g
+npx skills add Xiejiayun/xstack --skill worktree-autopilot -g
 
 # Install into the current project only
 npx skills add Xiejiayun/xstack
@@ -30,7 +30,7 @@ npx skills add Xiejiayun/xstack --list
 npx skills update -g
 
 # Remove a globally installed skill
-npx skills remove worktree-pr-flow -g
+npx skills remove worktree-autopilot -g
 ```
 
 ## Structure
@@ -38,7 +38,7 @@ npx skills remove worktree-pr-flow -g
 ```text
 xstack/
 ├── skills/                         # Canonical skills directory (single source of truth)
-│   └── worktree-pr-flow/
+│   └── worktree-autopilot/
 │       ├── SKILL.md                # Skill instructions
 │       └── scripts/
 │           ├── wt-flow.ps1         # Windows PowerShell helper
@@ -53,15 +53,16 @@ xstack/
 
 ## Available Skills
 
-### `worktree-pr-flow`
+### `worktree-autopilot`
 
-End-to-end isolated development flow using Git worktrees and GitHub PRs:
+Autonomous end-to-end feature delivery using Git worktrees and GitHub PRs:
 
 1. Fetches latest `main` without disturbing your current working tree.
 2. Creates a dedicated worktree under `.worktrees/<branch-slug>` on a new branch.
 3. Implements, tests, and commits changes strictly inside the worktree.
-4. Pushes the branch, opens a GitHub PR, waits for CI checks (if configured), and auto squash-merges into `main`.
-5. Removes the worktree, deletes the local and remote feature branches, and safely switches/syncs local `main` to the latest commit (if your primary repo has uncommitted work on another branch, it updates the local `main` ref without clobbering your edits).
+4. Proactively rebases onto `origin/main` (using `diff3` markers) and automatically resolves merge conflicts before pushing and merging, re-verifying after resolution.
+5. Pushes the branch, opens a GitHub PR, waits for CI checks (if configured), and auto squash-merges into `main`.
+6. Removes the worktree, deletes the local and remote feature branches, and safely switches/syncs local `main` to the latest commit (if your primary repo has uncommitted work on another branch, it updates the local `main` ref without clobbering your edits).
 
 **Prerequisites**: `git` and authenticated GitHub CLI (`gh auth login`).
 
