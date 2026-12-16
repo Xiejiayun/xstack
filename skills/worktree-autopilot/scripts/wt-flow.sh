@@ -2,12 +2,24 @@
 # Git worktree + GitHub PR lifecycle helper for worktree-autopilot (Bash).
 # Usage:
 #   wt-flow.sh preflight [base-branch]
-#   wt-flow.sh start <branch> [base-branch]
+#   wt-flow.sh start <branch> [base-branch] [--copy-env] [--init-submodules]
 #   wt-flow.sh sync <worktree-path> [base-branch]
-#   wt-flow.sh finish <pr> <worktree-path> <branch> [base-branch] [--force]
-#   wt-flow.sh abort <worktree-path> <branch> [base-branch] [--force]
+#   wt-flow.sh continue <worktree-path> [base-branch]
+#   wt-flow.sh wait-ci <pr> [--timeout <sec>] [--poll <sec>] [--grace <sec>]
+#   wt-flow.sh finish <pr> <worktree-path> <branch> [base-branch] [--switch-to-base] [--force]
+#   wt-flow.sh abort <worktree-path> <branch> [base-branch] [--include-remote] [--force]
+#   wt-flow.sh cleanup [base-branch] [--switch-to-base] [--force]
 
 set -euo pipefail
+
+# Prevent non-TTY hangs from interactive credential, SSH, editor, pager, or CLI prompts
+# Note: Agent sandboxes often set GIT_EDITOR=false, which overrides '-c core.editor=true' and breaks 'git rebase --continue'!
+export GIT_TERMINAL_PROMPT=0
+export GH_PROMPT_DISABLED=1
+export GIT_EDITOR=true
+export GIT_SEQUENCE_EDITOR=true
+export GIT_PAGER=cat
+export GH_PAGER=cat
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
@@ -20,6 +32,24 @@ normalize_path() {
     local dir base
     dir="$(dirname "$p")"; base="$(basename "$p")"
     if [[ -d "$dir" ]]; then echo "$(cd "$dir" && pwd -P)/$base"; else echo "${p%/}"; fi
+  fi
+}
+
+paths_equal() {
+  local a="$1" b="$2"
+  if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* || "${OS:-}" == "Windows_NT" ]]; then
+    [[ "${a,,}" == "${b,,}" ]]
+  else
+    [[ "$a" == "$b" ]]
+  fi
+}
+
+path_starts_with() {
+  local path="$1" prefix="$2"
+  if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* || "${OS:-}" == "Windows_NT" ]]; then
+    [[ "${path,,}" == "${prefix,,}"/* || "${path,,}" == "${prefix,,}" ]]
+  else
+    [[ "$path" == "$prefix"/* || "$path" == "$prefix" ]]
   fi
 }
 
@@ -36,8 +66,32 @@ get_git_common_dir() {
   if [[ "$raw" = /* || "$raw" =~ ^[A-Za-z]:[\\/] ]]; then normalize_path "$raw"; else normalize_path "$main_root/$raw"; fi
 }
 
+load_repo_meta() {
+  local main_root="$1" meta_out=""
+  META_DEFAULT_BRANCH=""
+  META_SQUASH="true"
+  META_REBASE="true"
+  META_MERGE="true"
+  META_RECOMMENDED="squash"
+
+  if command -v gh >/dev/null 2>&1; then
+    meta_out="$(cd "$main_root" && gh repo view --json defaultBranchRef,squashMergeAllowed,rebaseMergeAllowed,mergeCommitAllowed \
+      -q '[.defaultBranchRef.name // "", (.squashMergeAllowed|tostring), (.rebaseMergeAllowed|tostring), (.mergeCommitAllowed|tostring)] | @tsv' 2>/dev/null || true)"
+    if [[ -n "$meta_out" ]]; then
+      IFS=$'\t' read -r META_DEFAULT_BRANCH META_SQUASH META_REBASE META_MERGE <<< "$meta_out"
+      if [[ "$META_SQUASH" == "true" ]]; then
+        META_RECOMMENDED="squash"
+      elif [[ "$META_REBASE" == "true" ]]; then
+        META_RECOMMENDED="rebase"
+      elif [[ "$META_MERGE" == "true" ]]; then
+        META_RECOMMENDED="merge"
+      fi
+    fi
+  fi
+}
+
 resolve_base_branch() {
-  local main_root="$1" requested="${2:-}" sym gh_default
+  local main_root="$1" requested="${2:-}" default_hint="${3:-}" sym gh_default
   [[ -n "$requested" ]] && { echo "$requested"; return; }
   if sym="$(git -C "$main_root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
     echo "${sym#origin/}"; return
@@ -45,10 +99,70 @@ resolve_base_branch() {
   for cand in main master; do
     if git -C "$main_root" show-ref --verify --quiet "refs/remotes/origin/$cand"; then echo "$cand"; return; fi
   done
+  if [[ -n "$default_hint" ]]; then
+    echo "$default_hint"; return
+  fi
   if command -v gh >/dev/null 2>&1 && gh_default="$(cd "$main_root" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)" && [[ -n "$gh_default" ]]; then
     echo "$gh_default"; return
   fi
   echo "main"
+}
+
+find_pr_template() {
+  local root="$1" rel
+  for rel in \
+    ".github/pull_request_template.md" \
+    ".github/PULL_REQUEST_TEMPLATE.md" \
+    "docs/pull_request_template.md" \
+    "pull_request_template.md" \
+    "PULL_REQUEST_TEMPLATE.md"; do
+    if [[ -f "$root/$rel" ]]; then
+      echo "$rel"
+      return
+    fi
+  done
+  if [[ -d "$root/.github/PULL_REQUEST_TEMPLATE" ]]; then
+    local first=""
+    for f in "$root/.github/PULL_REQUEST_TEMPLATE"/*.md; do
+      if [[ -f "$f" ]]; then
+        first=".github/PULL_REQUEST_TEMPLATE/$(basename "$f")"
+        break
+      fi
+    done
+    if [[ -n "$first" ]]; then
+      echo "$first"
+      return
+    fi
+  fi
+  echo ""
+}
+
+get_untracked_env_files() {
+  local main_root="$1" list="" f name
+  shopt -s nullglob dotglob
+  for f in "$main_root"/.env "$main_root"/.env.*; do
+    [[ -f "$f" ]] || continue
+    name="$(basename "$f")"
+    [[ "$name" =~ \.(example|sample|template|dist)$ ]] && continue
+    if ! git -C "$main_root" ls-files --error-unmatch "$name" >/dev/null 2>&1; then
+      list="${list:+$list;}$name"
+    fi
+  done
+  shopt -u nullglob dotglob
+  echo "$list"
+}
+
+has_workflows() {
+  local root="$1" f
+  if [[ -d "$root/.github/workflows" ]]; then
+    for f in "$root/.github/workflows"/*.yml "$root/.github/workflows"/*.yaml; do
+      if [[ -f "$f" ]]; then
+        echo "true"
+        return
+      fi
+    done
+  fi
+  echo "false"
 }
 
 ensure_worktrees_excluded() {
@@ -89,7 +203,7 @@ find_worktree_for_branch() {
 is_registered_worktree() {
   local main_root="$1" target_path="$2" wt
   while IFS= read -r wt; do
-    [[ "$(normalize_path "$wt")" == "$target_path" ]] && return 0
+    paths_equal "$(normalize_path "$wt")" "$target_path" && return 0
   done < <(git -C "$main_root" worktree list --porcelain | awk '/^worktree / { print substr($0, 10) }')
   return 1
 }
@@ -117,6 +231,13 @@ sync_local_base_safely() {
   fi
 }
 
+stop_worktree_locks() {
+  local norm_wt="$1"
+  if [[ -d "$norm_wt" ]]; then
+    git -C "$norm_wt" fsmonitor--daemon stop >/dev/null 2>&1 || true
+  fi
+}
+
 remove_registered_worktree() {
   local main_root="$1" norm_wt="$2" force="$3" check_unmerged="$4" base="$5"
   if ! is_registered_worktree "$main_root" "$norm_wt"; then
@@ -132,12 +253,65 @@ remove_registered_worktree() {
       [[ "$ahead" -eq 0 ]] || fail "Branch has $ahead unmerged commit(s) ahead of origin/$base. Re-run with --force to discard."
     fi
   fi
-  if [[ "$force" == "true" ]]; then
-    git -C "$main_root" worktree remove --force "$norm_wt"
-  else
-    git -C "$main_root" worktree remove "$norm_wt"
+
+  stop_worktree_locks "$norm_wt"
+
+  local rm_args=(-C "$main_root" worktree remove)
+  [[ "$force" == "true" ]] && rm_args+=(--force)
+  rm_args+=("$norm_wt")
+
+  if ! git "${rm_args[@]}" >/dev/null 2>&1; then
+    sleep 1
+    stop_worktree_locks "$norm_wt"
+    git "${rm_args[@]}"
   fi
   echo "true"
+}
+
+sync_primary_after_merge() {
+  local main_root="$1" base="$2" allow_switch="$3"
+  git -C "$main_root" fetch --prune origin >/dev/null 2>&1
+  git -C "$main_root" fetch origin "$base" >/dev/null 2>&1
+
+  local current_branch main_dirty
+  current_branch="$(git -C "$main_root" branch --show-current)"
+  main_dirty="$(git -C "$main_root" status --porcelain)"
+  SYNC_SWITCHED_TO_BASE="false"
+  SYNC_BASE_SYNCED="false"
+
+  if [[ "$current_branch" == "$base" ]]; then
+    if [[ -z "$main_dirty" ]]; then
+      if git -C "$main_root" merge --ff-only "origin/$base" >/dev/null 2>&1; then
+        SYNC_BASE_SYNCED="true"
+      else
+        warn "Primary repo is on '$base' but could not fast-forward to origin/$base."
+      fi
+    else
+      warn "Primary repo is on '$base' with uncommitted changes. Fetched origin/$base without merging."
+    fi
+  elif [[ "$allow_switch" == "true" && -z "$main_dirty" ]]; then
+    if git -C "$main_root" show-ref --verify --quiet "refs/heads/$base"; then
+      git -C "$main_root" switch "$base" >/dev/null 2>&1
+    else
+      git -C "$main_root" switch -c "$base" --track "origin/$base" >/dev/null 2>&1
+    fi
+    SYNC_SWITCHED_TO_BASE="true"
+    if git -C "$main_root" merge --ff-only "origin/$base" >/dev/null 2>&1; then
+      SYNC_BASE_SYNCED="true"
+    else
+      warn "Switched to '$base' but could not fast-forward to origin/$base."
+    fi
+  else
+    # Preserve the user's checked-out branch in MAIN_ROOT and fast-forward local base ref in background
+    if git -C "$main_root" fetch origin "$base:$base" >/dev/null 2>&1; then
+      SYNC_BASE_SYNCED="true"
+    else
+      warn "Could not fast-forward local '$base' ref while preserving active branch '$current_branch'."
+    fi
+  fi
+
+  SYNC_ACTIVE_BRANCH="$(git -C "$main_root" branch --show-current)"
+  SYNC_BASE_COMMIT="$(git -C "$main_root" rev-parse --short "refs/heads/$base" 2>/dev/null || git -C "$main_root" rev-parse --short "refs/remotes/origin/$base" 2>/dev/null || true)"
 }
 
 ACTION="${1:-}"
@@ -145,26 +319,58 @@ shift || true
 
 case "$ACTION" in
   preflight)
+    BASE_REQ=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -BaseBranch|--base-branch|--base) BASE_REQ="${2:-}"; shift 2 ;;
+        *) BASE_REQ="$1"; shift ;;
+      esac
+    done
     MAIN_ROOT="$(get_primary_repo_root)"
     assert_preflight "$MAIN_ROOT"
-    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "${1:-}")"
+    load_repo_meta "$MAIN_ROOT"
+    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ" "$META_DEFAULT_BRANCH")"
     EXCLUDED_ADDED="$(ensure_worktrees_excluded "$MAIN_ROOT")"
     PRIMARY_DIRTY="false"
     [[ -n "$(git -C "$MAIN_ROOT" status --porcelain)" ]] && PRIMARY_DIRTY="true"
+    HAS_SUB="false"
+    [[ -f "$MAIN_ROOT/.gitmodules" ]] && HAS_SUB="true"
+
     echo "MAIN_ROOT=$MAIN_ROOT"
     echo "ORIGIN_URL=$(git -C "$MAIN_ROOT" remote get-url origin)"
     echo "BASE_BRANCH=$BASE_BRANCH"
     echo "PRIMARY_BRANCH=$(git -C "$MAIN_ROOT" branch --show-current)"
     echo "PRIMARY_DIRTY=$PRIMARY_DIRTY"
     echo "WORKTREES_EXCLUDED_ADDED=$EXCLUDED_ADDED"
+    echo "RECOMMENDED_MERGE=$META_RECOMMENDED"
+    echo "SQUASH_MERGE_ALLOWED=$META_SQUASH"
+    echo "REBASE_MERGE_ALLOWED=$META_REBASE"
+    echo "MERGE_COMMIT_ALLOWED=$META_MERGE"
+    echo "HAS_WORKFLOWS=$(has_workflows "$MAIN_ROOT")"
+    echo "PR_TEMPLATE=$(find_pr_template "$MAIN_ROOT")"
+    echo "HAS_SUBMODULES=$HAS_SUB"
+    echo "ENV_FILES_IN_MAIN=$(get_untracked_env_files "$MAIN_ROOT")"
     ;;
 
   start)
-    BRANCH="${1:-}"; BASE_REQ="${2:-}"
-    [[ -n "$BRANCH" ]] || fail "Usage: wt-flow.sh start <branch> [base-branch]"
+    COPY_ENV="false"; INIT_SUBMODULES="false"; BRANCH_ARG=""; BASE_ARG=""; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --copy-env|-CopyEnv) COPY_ENV="true"; shift ;;
+        --init-submodules|-InitSubmodules) INIT_SUBMODULES="true"; shift ;;
+        --branch|-Branch) BRANCH_ARG="${2:-}"; shift 2 ;;
+        --base-branch|--base|-BaseBranch) BASE_ARG="${2:-}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
+    done
+    BRANCH="${BRANCH_ARG:-${POSITIONAL[0]:-}}"
+    BASE_REQ="${BASE_ARG:-${POSITIONAL[1]:-}}"
+    [[ -n "$BRANCH" ]] || fail "Usage: wt-flow.sh start <branch> [base-branch] [--copy-env] [--init-submodules]"
+
     MAIN_ROOT="$(get_primary_repo_root)"
     assert_preflight "$MAIN_ROOT"
-    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
+    load_repo_meta "$MAIN_ROOT"
+    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ" "$META_DEFAULT_BRANCH")"
     ensure_worktrees_excluded "$MAIN_ROOT" >/dev/null
 
     git check-ref-format --branch "$BRANCH" >/dev/null 2>&1 || fail "Invalid Git branch name: '$BRANCH'"
@@ -178,40 +384,78 @@ case "$ACTION" in
     TARGET_PATH="$WORKTREES_ROOT/$(get_dir_slug "$BRANCH")"
     [[ ! -e "$TARGET_PATH" ]] || fail "Target worktree directory already exists: $TARGET_PATH"
 
-    git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH"
+    git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH" >/dev/null 2>&1
     git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/remotes/origin/$BASE_BRANCH" \
       || fail "Remote branch 'origin/$BASE_BRANCH' does not exist."
 
     sync_local_base_safely "$MAIN_ROOT" "$BASE_BRANCH"
     mkdir -p "$WORKTREES_ROOT"
-    git -C "$MAIN_ROOT" worktree add -b "$BRANCH" "$TARGET_PATH" "origin/$BASE_BRANCH"
+    git -C "$MAIN_ROOT" -c core.longpaths=true worktree add -b "$BRANCH" "$TARGET_PATH" "origin/$BASE_BRANCH" >/dev/null 2>&1
 
     WT_BRANCH="$(git -C "$TARGET_PATH" branch --show-current)"
     [[ "$WT_BRANCH" == "$BRANCH" ]] || fail "Worktree verification failed: expected '$BRANCH', got '$WT_BRANCH'."
+
+    ENV_IN_MAIN="$(get_untracked_env_files "$MAIN_ROOT")"
+    ENV_COPIED=""
+    if [[ "$COPY_ENV" == "true" && -n "$ENV_IN_MAIN" ]]; then
+      IFS=';' read -r -a ENV_ARR <<< "$ENV_IN_MAIN"
+      for env_name in "${ENV_ARR[@]}"; do
+        [[ -n "$env_name" ]] || continue
+        if [[ -f "$MAIN_ROOT/$env_name" && ! -e "$TARGET_PATH/$env_name" ]]; then
+          cp "$MAIN_ROOT/$env_name" "$TARGET_PATH/$env_name"
+          ENV_COPIED="${ENV_COPIED:+$ENV_COPIED;}$env_name"
+        fi
+      done
+    fi
+
+    HAS_SUB_WT="false"
+    [[ -f "$TARGET_PATH/.gitmodules" ]] && HAS_SUB_WT="true"
+    SUB_INIT_DONE="false"
+    if [[ "$INIT_SUBMODULES" == "true" && "$HAS_SUB_WT" == "true" ]]; then
+      git -C "$TARGET_PATH" submodule update --init --recursive
+      SUB_INIT_DONE="true"
+    fi
 
     echo "MAIN_ROOT=$MAIN_ROOT"
     echo "BASE_BRANCH=$BASE_BRANCH"
     echo "BRANCH=$BRANCH"
     echo "WORKTREE_PATH=$(normalize_path "$TARGET_PATH")"
     echo "BASE_COMMIT=$(git -C "$TARGET_PATH" rev-parse --short HEAD)"
+    echo "RECOMMENDED_MERGE=$META_RECOMMENDED"
+    echo "HAS_WORKFLOWS=$(has_workflows "$TARGET_PATH")"
+    echo "PR_TEMPLATE=$(find_pr_template "$TARGET_PATH")"
+    echo "HAS_SUBMODULES=$HAS_SUB_WT"
+    echo "SUBMODULES_INITIALIZED=$SUB_INIT_DONE"
+    echo "ENV_FILES_IN_MAIN=$ENV_IN_MAIN"
+    echo "ENV_FILES_COPIED=$ENV_COPIED"
     ;;
 
   sync)
-    WT_PATH="${1:-}"; BASE_REQ="${2:-}"
+    WT_ARG=""; BASE_ARG=""; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --worktree-path|-WorktreePath) WT_ARG="${2:-}"; shift 2 ;;
+        --base-branch|--base|-BaseBranch) BASE_ARG="${2:-}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
+    done
+    WT_PATH="${WT_ARG:-${POSITIONAL[0]:-}}"
+    BASE_REQ="${BASE_ARG:-${POSITIONAL[1]:-}}"
     [[ -n "$WT_PATH" ]] || fail "Usage: wt-flow.sh sync <worktree-path> [base-branch]"
+
     MAIN_ROOT="$(get_primary_repo_root)"
     BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
     NORM_WT="$(normalize_path "$WT_PATH")"
-    [[ "$NORM_WT" != "$MAIN_ROOT" ]] || fail "Refusing to rebase primary repo root ($MAIN_ROOT)."
+    ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to rebase primary repo root ($MAIN_ROOT)."
     is_registered_worktree "$MAIN_ROOT" "$NORM_WT" || fail "Path '$NORM_WT' is not a registered Git worktree."
 
     if git_path_exists "$NORM_WT" "rebase-merge" || git_path_exists "$NORM_WT" "rebase-apply"; then
-      fail "Worktree '$NORM_WT' already has a rebase in progress. Resolve and run 'git rebase --continue' or 'git rebase --abort'."
+      fail "Worktree '$NORM_WT' already has a rebase in progress. Resolve and run 'wt-flow continue' or 'git rebase --abort'."
     fi
     WT_DIRTY="$(git -C "$NORM_WT" status --porcelain)"
     [[ -z "$WT_DIRTY" ]] || fail "Worktree '$NORM_WT' has uncommitted changes. Commit or clean them before syncing."
 
-    git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH"
+    git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH" >/dev/null 2>&1
     BEHIND="$(git -C "$NORM_WT" rev-list --count "HEAD..origin/$BASE_BRANCH")"
     if [[ "$BEHIND" -eq 0 ]]; then
       echo "SYNC_STATUS=UP_TO_DATE"
@@ -243,26 +487,202 @@ case "$ACTION" in
     fail "git rebase origin/$BASE_BRANCH failed unexpectedly."
     ;;
 
-  finish)
-    FORCE="false"; POSITIONAL=()
-    for arg in "$@"; do
-      if [[ "$arg" == "--force" || "$arg" == "-f" ]]; then FORCE="true"; else POSITIONAL+=("$arg"); fi
+  continue)
+    WT_ARG=""; BASE_ARG=""; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --worktree-path|-WorktreePath) WT_ARG="${2:-}"; shift 2 ;;
+        --base-branch|--base|-BaseBranch) BASE_ARG="${2:-}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
     done
-    PR_REF="${POSITIONAL[0]:-}"; WT_PATH="${POSITIONAL[1]:-}"; BRANCH="${POSITIONAL[2]:-}"; BASE_REQ="${POSITIONAL[3]:-}"
+    WT_PATH="${WT_ARG:-${POSITIONAL[0]:-}}"
+    BASE_REQ="${BASE_ARG:-${POSITIONAL[1]:-}}"
+    [[ -n "$WT_PATH" ]] || fail "Usage: wt-flow.sh continue <worktree-path> [base-branch]"
+
+    MAIN_ROOT="$(get_primary_repo_root)"
+    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
+    NORM_WT="$(normalize_path "$WT_PATH")"
+    ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to run rebase --continue on primary repo root ($MAIN_ROOT)."
+    is_registered_worktree "$MAIN_ROOT" "$NORM_WT" || fail "Path '$NORM_WT' is not a registered Git worktree."
+
+    if ! git_path_exists "$NORM_WT" "rebase-merge" && ! git_path_exists "$NORM_WT" "rebase-apply"; then
+      fail "No rebase in progress in '$NORM_WT'."
+    fi
+
+    UNMERGED="$(git -C "$NORM_WT" diff --name-only --diff-filter=U || true)"
+    if [[ -n "$UNMERGED" ]]; then
+      UNMERGED_LIST="$(printf '%s\n' "$UNMERGED" | awk 'NF { if (n++) printf ", "; printf "%s", $0 }')"
+      fail "Unstaged/unmerged files remain ('git add' resolved files first): $UNMERGED_LIST"
+    fi
+
+    MARKER_OUT=""
+    if ! MARKER_OUT="$(git -C "$NORM_WT" diff --cached --check 2>&1)"; then
+      if printf '%s\n' "$MARKER_OUT" | grep -qi "leftover conflict marker"; then
+        fail "Leftover conflict markers detected in staged changes:\n$MARKER_OUT"
+      fi
+    fi
+
+    if git -C "$NORM_WT" -c core.editor=true -c merge.conflictStyle=diff3 rebase --continue >/dev/null 2>&1; then
+      echo "SYNC_STATUS=REBASED"
+      echo "BASE_BRANCH=$BASE_BRANCH"
+      echo "HEAD_COMMIT=$(git -C "$NORM_WT" rev-parse --short HEAD)"
+      echo "CONFLICT_FILES="
+      exit 0
+    fi
+
+    if git_path_exists "$NORM_WT" "rebase-merge" || git_path_exists "$NORM_WT" "rebase-apply"; then
+      CONFLICTS="$(git -C "$NORM_WT" diff --name-only --diff-filter=U || true)"
+      COUNT="$(printf '%s\n' "$CONFLICTS" | awk 'NF { c++ } END { print c+0 }')"
+      if (( COUNT > 0 )); then
+        LIST="$(printf '%s\n' "$CONFLICTS" | awk 'NF { if (n++) printf ";"; printf "%s", $0 }')"
+        echo "SYNC_STATUS=CONFLICT"
+        echo "BASE_BRANCH=$BASE_BRANCH"
+        echo "CONFLICT_COUNT=$COUNT"
+        echo "CONFLICT_FILES=$LIST"
+        exit 2
+      fi
+    fi
+
+    fail "git rebase --continue failed unexpectedly."
+    ;;
+
+  wait-ci)
+    PR_ARG=""; TIMEOUT_SEC=1800; POLL_SEC=10; GRACE_SEC=20; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --pr|-Pr) PR_ARG="${2:-}"; shift 2 ;;
+        --timeout|-TimeoutSeconds) TIMEOUT_SEC="${2:-1800}"; shift 2 ;;
+        --poll|-PollSeconds) POLL_SEC="${2:-10}"; shift 2 ;;
+        --grace|-InitialGraceSeconds) GRACE_SEC="${2:-20}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
+    done
+    PR_REF="${PR_ARG:-${POSITIONAL[0]:-}}"
+    [[ -n "$PR_REF" ]] || fail "Usage: wt-flow.sh wait-ci <pr> [--timeout <sec>] [--poll <sec>] [--grace <sec>]"
+    (( POLL_SEC < 1 )) && POLL_SEC=5
+
+    MAIN_ROOT="$(get_primary_repo_root)"
+    assert_preflight "$MAIN_ROOT"
+    HAS_WF="$(has_workflows "$MAIN_ROOT")"
+    START_TS="$(date +%s)"
+    DEADLINE=$(( START_TS + TIMEOUT_SEC ))
+    if [[ "$HAS_WF" == "true" ]]; then
+      GRACE_DEADLINE=$(( START_TS + GRACE_SEC ))
+    else
+      GRACE_DEADLINE=$(( START_TS + 5 ))
+    fi
+    SHORT_SLEEP=$(( POLL_SEC < 3 ? POLL_SEC : 3 ))
+
+    cd "$MAIN_ROOT"
+    while true; do
+      ERR_FILE="$(mktemp)"
+      OUT=""
+      CODE=0
+      OUT="$(gh pr checks "$PR_REF" --json bucket,name,link,workflow \
+        -q '[length, ([.[] | select(.bucket=="pending")] | length), ([.[] | select(.bucket=="pass" or .bucket=="skipping")] | length), ([.[] | select(.bucket=="fail" or .bucket=="cancel")] | length), ([.[] | select(.bucket=="fail" or .bucket=="cancel") | (if (.workflow // "") != "" then .workflow + "/" + .name else .name end)] | join(";")), ([.[] | select(.bucket=="fail" or .bucket=="cancel") | (.link // "")] | unique | join(";")), ([.[] | select(.bucket=="pending") | (if (.workflow // "") != "" then .workflow + "/" + .name else .name end)] | join(";"))] | @tsv' 2>"$ERR_FILE")" || CODE=$?
+      ERR_MSG="$(cat "$ERR_FILE")"
+      rm -f "$ERR_FILE"
+
+      if printf '%s\n%s\n' "$OUT" "$ERR_MSG" | grep -qi "no checks reported"; then
+        if (( $(date +%s) < GRACE_DEADLINE )); then
+          sleep "$SHORT_SLEEP"
+          continue
+        fi
+        echo "CI_STATUS=NO_CHECKS"
+        echo "TOTAL_CHECKS=0"
+        echo "PASSED_COUNT=0"
+        echo "FAILED_COUNT=0"
+        echo "FAILED_CHECKS="
+        echo "FAILED_RUN_IDS="
+        exit 0
+      fi
+
+      if [[ -z "$OUT" ]]; then
+        fail "gh pr checks '$PR_REF' failed (exit $CODE): $ERR_MSG"
+      fi
+
+      IFS=$'\t' read -r TOTAL PENDING PASSED FAILED FAILED_NAMES FAILED_LINKS PENDING_NAMES <<< "$OUT"
+      TOTAL="${TOTAL:-0}"; PENDING="${PENDING:-0}"; PASSED="${PASSED:-0}"; FAILED="${FAILED:-0}"
+
+      if (( TOTAL == 0 )); then
+        if (( $(date +%s) < GRACE_DEADLINE )); then
+          sleep "$SHORT_SLEEP"
+          continue
+        fi
+        echo "CI_STATUS=NO_CHECKS"
+        echo "TOTAL_CHECKS=0"
+        echo "PASSED_COUNT=0"
+        echo "FAILED_COUNT=0"
+        echo "FAILED_CHECKS="
+        echo "FAILED_RUN_IDS="
+        exit 0
+      fi
+
+      if (( PENDING == 0 )); then
+        if (( FAILED > 0 )); then
+          RUN_IDS="$(printf '%s' "$FAILED_LINKS" | tr ';' '\n' | sed -nE 's|.*/actions/runs/([0-9]+).*|\1|p' | awk 'NF && !seen[$0]++ { if (n++) printf ";"; printf "%s", $0 }')"
+          echo "CI_STATUS=FAIL"
+          echo "TOTAL_CHECKS=$TOTAL"
+          echo "PASSED_COUNT=$PASSED"
+          echo "FAILED_COUNT=$FAILED"
+          echo "FAILED_CHECKS=$FAILED_NAMES"
+          echo "FAILED_RUN_IDS=$RUN_IDS"
+          echo "FAILED_LINKS=$FAILED_LINKS"
+          exit 3
+        fi
+
+        echo "CI_STATUS=PASS"
+        echo "TOTAL_CHECKS=$TOTAL"
+        echo "PASSED_COUNT=$PASSED"
+        echo "FAILED_COUNT=0"
+        echo "FAILED_CHECKS="
+        echo "FAILED_RUN_IDS="
+        exit 0
+      fi
+
+      if (( $(date +%s) >= DEADLINE )); then
+        echo "CI_STATUS=TIMEOUT"
+        echo "TOTAL_CHECKS=$TOTAL"
+        echo "PENDING_COUNT=$PENDING"
+        echo "PENDING_CHECKS=$PENDING_NAMES"
+        exit 4
+      fi
+
+      sleep "$POLL_SEC"
+    done
+    ;;
+
+  finish)
+    FORCE="false"; SWITCH_TO_BASE="false"; PR_ARG=""; WT_ARG=""; BRANCH_ARG=""; BASE_ARG=""; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force|-f|-Force) FORCE="true"; shift ;;
+        --switch-to-base|-SwitchToBase) SWITCH_TO_BASE="true"; shift ;;
+        --pr|-Pr) PR_ARG="${2:-}"; shift 2 ;;
+        --worktree-path|-WorktreePath) WT_ARG="${2:-}"; shift 2 ;;
+        --branch|-Branch) BRANCH_ARG="${2:-}"; shift 2 ;;
+        --base-branch|--base|-BaseBranch) BASE_ARG="${2:-}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
+    done
+    PR_REF="${PR_ARG:-${POSITIONAL[0]:-}}"
+    WT_PATH="${WT_ARG:-${POSITIONAL[1]:-}}"
+    BRANCH="${BRANCH_ARG:-${POSITIONAL[2]:-}}"
+    BASE_REQ="${BASE_ARG:-${POSITIONAL[3]:-}}"
     [[ -n "$PR_REF" && -n "$WT_PATH" && -n "$BRANCH" ]] \
-      || fail "Usage: wt-flow.sh finish <pr> <worktree-path> <branch> [base-branch] [--force]"
+      || fail "Usage: wt-flow.sh finish <pr> <worktree-path> <branch> [base-branch] [--switch-to-base] [--force]"
 
     MAIN_ROOT="$(get_primary_repo_root)"
     assert_preflight "$MAIN_ROOT"
     BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
     [[ "$BRANCH" != "$BASE_BRANCH" ]] || fail "Refusing to delete base branch '$BASE_BRANCH'."
     NORM_WT="$(normalize_path "$WT_PATH")"
-    [[ "$NORM_WT" != "$MAIN_ROOT" ]] || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
+    ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
 
     cd "$MAIN_ROOT"
-    PR_STATE="$(gh pr view "$PR_REF" --json state -q .state)"
-    PR_URL="$(gh pr view "$PR_REF" --json url -q .url)"
-    MERGE_COMMIT="$(gh pr view "$PR_REF" --json mergeCommit -q '.mergeCommit.oid // ""')"
+    PR_TSV="$(gh pr view "$PR_REF" --json state,url,mergeCommit -q '[.state, .url, (.mergeCommit.oid // "")] | @tsv')"
+    IFS=$'\t' read -r PR_STATE PR_URL MERGE_COMMIT <<< "$PR_TSV"
     [[ "$PR_STATE" == "MERGED" ]] || fail "PR '$PR_REF' is '$PR_STATE' (expected 'MERGED'). Refusing cleanup."
 
     WORKTREE_REMOVED="$(remove_registered_worktree "$MAIN_ROOT" "$NORM_WT" "$FORCE" "false" "$BASE_BRANCH")"
@@ -270,7 +690,7 @@ case "$ACTION" in
 
     LOCAL_DELETED="false"
     if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-      git -C "$MAIN_ROOT" branch -D "$BRANCH"
+      git -C "$MAIN_ROOT" branch -D "$BRANCH" >/dev/null 2>&1
       LOCAL_DELETED="true"
     fi
 
@@ -279,31 +699,7 @@ case "$ACTION" in
       git -C "$MAIN_ROOT" push origin --delete "$BRANCH" >/dev/null 2>&1 && REMOTE_DELETED="true"
     fi
 
-    git -C "$MAIN_ROOT" fetch --prune origin
-    git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH"
-
-    CURRENT_BRANCH="$(git -C "$MAIN_ROOT" branch --show-current)"
-    MAIN_DIRTY="$(git -C "$MAIN_ROOT" status --porcelain)"
-    SWITCHED_TO_BASE="false"; BASE_SYNCED="false"
-
-    if [[ -z "$MAIN_DIRTY" ]]; then
-      if [[ "$CURRENT_BRANCH" != "$BASE_BRANCH" ]]; then
-        if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BASE_BRANCH"; then
-          git -C "$MAIN_ROOT" switch "$BASE_BRANCH"
-        else
-          git -C "$MAIN_ROOT" switch -c "$BASE_BRANCH" --track "origin/$BASE_BRANCH"
-        fi
-      fi
-      SWITCHED_TO_BASE="true"
-      if git -C "$MAIN_ROOT" merge --ff-only "origin/$BASE_BRANCH"; then BASE_SYNCED="true"; else
-        warn "Switched to '$BASE_BRANCH' but could not fast-forward to origin/$BASE_BRANCH."
-      fi
-    elif [[ "$CURRENT_BRANCH" != "$BASE_BRANCH" ]]; then
-      git -C "$MAIN_ROOT" fetch origin "$BASE_BRANCH:$BASE_BRANCH" >/dev/null 2>&1 && BASE_SYNCED="true"
-      warn "Primary repo has uncommitted changes on '$CURRENT_BRANCH'. Updated local '$BASE_BRANCH' ref without switching."
-    else
-      warn "Primary repo is on '$BASE_BRANCH' with uncommitted changes. Fetched origin/$BASE_BRANCH without merging."
-    fi
+    sync_primary_after_merge "$MAIN_ROOT" "$BASE_BRANCH" "$SWITCH_TO_BASE"
 
     echo "PR_STATE=MERGED"
     echo "PR_URL=$PR_URL"
@@ -312,40 +708,140 @@ case "$ACTION" in
     echo "LOCAL_BRANCH_DELETED=$LOCAL_DELETED"
     echo "REMOTE_BRANCH_DELETED=$REMOTE_DELETED"
     echo "BASE_BRANCH=$BASE_BRANCH"
-    echo "BASE_COMMIT=$(git -C "$MAIN_ROOT" rev-parse --short "refs/heads/$BASE_BRANCH" 2>/dev/null || true)"
-    echo "BASE_SYNCED=$BASE_SYNCED"
-    echo "ACTIVE_BRANCH=$(git -C "$MAIN_ROOT" branch --show-current)"
-    echo "SWITCHED_TO_BASE=$SWITCHED_TO_BASE"
+    echo "BASE_COMMIT=$SYNC_BASE_COMMIT"
+    echo "BASE_SYNCED=$SYNC_BASE_SYNCED"
+    echo "ACTIVE_BRANCH=$SYNC_ACTIVE_BRANCH"
+    echo "SWITCHED_TO_BASE=$SYNC_SWITCHED_TO_BASE"
     ;;
 
   abort)
-    FORCE="false"; POSITIONAL=()
-    for arg in "$@"; do
-      if [[ "$arg" == "--force" || "$arg" == "-f" ]]; then FORCE="true"; else POSITIONAL+=("$arg"); fi
+    FORCE="false"; INCLUDE_REMOTE="false"; WT_ARG=""; BRANCH_ARG=""; BASE_ARG=""; POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force|-f|-Force) FORCE="true"; shift ;;
+        --include-remote|-IncludeRemote) INCLUDE_REMOTE="true"; shift ;;
+        --worktree-path|-WorktreePath) WT_ARG="${2:-}"; shift 2 ;;
+        --branch|-Branch) BRANCH_ARG="${2:-}"; shift 2 ;;
+        --base-branch|--base|-BaseBranch) BASE_ARG="${2:-}"; shift 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+      esac
     done
-    WT_PATH="${POSITIONAL[0]:-}"; BRANCH="${POSITIONAL[1]:-}"; BASE_REQ="${POSITIONAL[2]:-}"
-    [[ -n "$WT_PATH" && -n "$BRANCH" ]] || fail "Usage: wt-flow.sh abort <worktree-path> <branch> [base-branch] [--force]"
+    WT_PATH="${WT_ARG:-${POSITIONAL[0]:-}}"
+    BRANCH="${BRANCH_ARG:-${POSITIONAL[1]:-}}"
+    BASE_REQ="${BASE_ARG:-${POSITIONAL[2]:-}}"
+    [[ -n "$WT_PATH" && -n "$BRANCH" ]] || fail "Usage: wt-flow.sh abort <worktree-path> <branch> [base-branch] [--include-remote] [--force]"
 
     MAIN_ROOT="$(get_primary_repo_root)"
     BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
     [[ "$BRANCH" != "$BASE_BRANCH" ]] || fail "Refusing to abort/delete base branch '$BASE_BRANCH'."
     NORM_WT="$(normalize_path "$WT_PATH")"
-    [[ "$NORM_WT" != "$MAIN_ROOT" ]] || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
+    ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
 
     cd "$MAIN_ROOT"
     remove_registered_worktree "$MAIN_ROOT" "$NORM_WT" "$FORCE" "true" "$BASE_BRANCH" >/dev/null
     git -C "$MAIN_ROOT" worktree prune
 
+    LOCAL_DELETED="false"
     if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-      if [[ "$FORCE" == "true" ]]; then git -C "$MAIN_ROOT" branch -D "$BRANCH"; else git -C "$MAIN_ROOT" branch -d "$BRANCH"; fi
+      if [[ "$FORCE" == "true" ]]; then git -C "$MAIN_ROOT" branch -D "$BRANCH" >/dev/null 2>&1; else git -C "$MAIN_ROOT" branch -d "$BRANCH" >/dev/null 2>&1; fi
+      LOCAL_DELETED="true"
+    fi
+
+    PR_CLOSED="false"
+    REMOTE_DELETED="false"
+    if [[ "$INCLUDE_REMOTE" == "true" ]]; then
+      if command -v gh >/dev/null 2>&1; then
+        OPEN_PR="$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number // ""' 2>/dev/null || true)"
+        if [[ -n "$OPEN_PR" ]]; then
+          gh pr close "$OPEN_PR" >/dev/null 2>&1 && PR_CLOSED="true" || true
+        fi
+      fi
+      if [[ -n "$(git -C "$MAIN_ROOT" ls-remote --heads origin "$BRANCH" 2>/dev/null)" ]]; then
+        git -C "$MAIN_ROOT" push origin --delete "$BRANCH" >/dev/null 2>&1 && REMOTE_DELETED="true" || true
+      fi
     fi
 
     echo "ABORTED=true"
     echo "WORKTREE_REMOVED=$NORM_WT"
     echo "BRANCH_DELETED=$BRANCH"
+    echo "LOCAL_BRANCH_DELETED=$LOCAL_DELETED"
+    echo "REMOTE_BRANCH_DELETED=$REMOTE_DELETED"
+    echo "PR_CLOSED=$PR_CLOSED"
+    ;;
+
+  cleanup)
+    FORCE="false"; SWITCH_TO_BASE="false"; BASE_REQ=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force|-f|-Force) FORCE="true"; shift ;;
+        --switch-to-base|-SwitchToBase) SWITCH_TO_BASE="true"; shift ;;
+        --base-branch|--base|-BaseBranch) BASE_REQ="${2:-}"; shift 2 ;;
+        *) BASE_REQ="$1"; shift ;;
+      esac
+    done
+
+    MAIN_ROOT="$(get_primary_repo_root)"
+    assert_preflight "$MAIN_ROOT"
+    BASE_BRANCH="$(resolve_base_branch "$MAIN_ROOT" "$BASE_REQ")"
+    WORKTREES_ROOT="$(normalize_path "$MAIN_ROOT/.worktrees")"
+
+    cd "$MAIN_ROOT"
+    CLEANED_COUNT=0
+    CLEANED_LIST=""
+    SKIPPED_LIST=""
+
+    while IFS=$'\t' read -r WT_ITEM BR_ITEM; do
+      [[ -n "$WT_ITEM" ]] || continue
+      NORM_ITEM="$(normalize_path "$WT_ITEM")"
+      paths_equal "$NORM_ITEM" "$MAIN_ROOT" && continue
+      path_starts_with "$NORM_ITEM" "$WORKTREES_ROOT" || continue
+
+      if [[ -z "$BR_ITEM" || "$BR_ITEM" == "$BASE_BRANCH" ]]; then
+        SKIPPED_LIST="${SKIPPED_LIST:+$SKIPPED_LIST;}$NORM_ITEM(detached-or-base)"
+        continue
+      fi
+
+      MERGED_NUM="$(gh pr list --head "$BR_ITEM" --state merged --limit 1 --json number -q '.[0].number // ""' 2>/dev/null || true)"
+      if [[ -z "$MERGED_NUM" ]]; then
+        SKIPPED_LIST="${SKIPPED_LIST:+$SKIPPED_LIST;}$BR_ITEM(not-merged)"
+        continue
+      fi
+
+      if [[ -d "$NORM_ITEM" && "$FORCE" != "true" ]]; then
+        if [[ -n "$(git -C "$NORM_ITEM" status --porcelain)" ]]; then
+          SKIPPED_LIST="${SKIPPED_LIST:+$SKIPPED_LIST;}$BR_ITEM(dirty)"
+          continue
+        fi
+      fi
+
+      remove_registered_worktree "$MAIN_ROOT" "$NORM_ITEM" "$FORCE" "false" "$BASE_BRANCH" >/dev/null
+      if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BR_ITEM"; then
+        git -C "$MAIN_ROOT" branch -D "$BR_ITEM" >/dev/null 2>&1 || true
+      fi
+      if [[ -n "$(git -C "$MAIN_ROOT" ls-remote --heads origin "$BR_ITEM" 2>/dev/null)" ]]; then
+        git -C "$MAIN_ROOT" push origin --delete "$BR_ITEM" >/dev/null 2>&1 || true
+      fi
+      CLEANED_COUNT=$(( CLEANED_COUNT + 1 ))
+      CLEANED_LIST="${CLEANED_LIST:+$CLEANED_LIST;}$BR_ITEM"
+    done < <(git -C "$MAIN_ROOT" worktree list --porcelain | awk '
+      /^worktree / { if (wt != "") print wt "\t" br; wt = substr($0, 10); br = "" }
+      /^branch refs\/heads\// { br = substr($0, 19) }
+      END { if (wt != "") print wt "\t" br }
+    ')
+
+    git -C "$MAIN_ROOT" worktree prune
+    sync_primary_after_merge "$MAIN_ROOT" "$BASE_BRANCH" "$SWITCH_TO_BASE"
+
+    echo "CLEANED_COUNT=$CLEANED_COUNT"
+    echo "CLEANED_BRANCHES=$CLEANED_LIST"
+    echo "SKIPPED=$SKIPPED_LIST"
+    echo "BASE_BRANCH=$BASE_BRANCH"
+    echo "BASE_COMMIT=$SYNC_BASE_COMMIT"
+    echo "BASE_SYNCED=$SYNC_BASE_SYNCED"
+    echo "ACTIVE_BRANCH=$SYNC_ACTIVE_BRANCH"
     ;;
 
   *)
-    fail "Unknown action '$ACTION'. Expected: preflight, start, sync, finish, abort"
+    fail "Unknown action '$ACTION'. Expected: preflight, start, sync, continue, wait-ci, finish, abort, cleanup"
     ;;
 esac

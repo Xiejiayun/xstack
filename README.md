@@ -39,10 +39,14 @@ npx skills remove worktree-autopilot -g
 xstack/
 ├── skills/                         # Canonical skills directory (single source of truth)
 │   └── worktree-autopilot/
-│       ├── SKILL.md                # Skill instructions
+│       ├── SKILL.md                # Skill instructions & workflow protocol
 │       └── scripts/
-│           ├── wt-flow.ps1         # Windows PowerShell helper
+│           ├── wt-flow.ps1         # Windows / cross-platform PowerShell helper
 │           └── wt-flow.sh          # macOS / Linux / Git Bash helper
+├── tests/                          # Cross-platform integration tests (bare repo + mock gh)
+│   ├── test-wt-flow.ps1            # PowerShell test suite
+│   └── test-wt-flow.sh             # Bash test suite
+├── .github/workflows/ci.yml        # Multi-OS CI matrix (Ubuntu, macOS, Windows)
 ├── .agents/skills.json             # Auto-discovery config for Antigravity
 ├── .vscode/settings.json           # Auto-discovery config for VS Code GitHub Copilot
 ├── AGENTS.md                       # Shared instructions for Codex, Copilot, and Antigravity
@@ -57,12 +61,11 @@ xstack/
 
 Autonomous end-to-end feature delivery using Git worktrees and GitHub PRs:
 
-1. Fetches latest `main` without disturbing your current working tree.
-2. Creates a dedicated worktree under `.worktrees/<branch-slug>` on a new branch.
-3. Implements, tests, and commits changes strictly inside the worktree.
-4. Proactively rebases onto `origin/main` (using `diff3` markers) and automatically resolves merge conflicts before pushing and merging, re-verifying after resolution.
-5. Pushes the branch, opens a GitHub PR, waits for CI checks (if configured), and auto squash-merges into `main`.
-6. Removes the worktree, deletes the local and remote feature branches, and safely switches/syncs local `main` to the latest commit (if your primary repo has uncommitted work on another branch, it updates the local `main` ref without clobbering your edits).
+1. **Preflight & Environment Detection (`preflight` / `start`)**: Verifies `git` + `gh` authentication, auto-excludes `.worktrees/` via `.git/info/exclude`, detects repository merge policies (`squash` / `rebase` / `merge`), PR templates, GitHub Actions workflows, submodules, and untracked `.env*` files (with optional `-CopyEnv` / `-InitSubmodules`).
+2. **Strict Worktree Isolation**: Creates `.worktrees/<branch-slug>` (`core.longpaths=true`) from latest `origin/main` without touching or switching your primary working tree.
+3. **Proactive Rebase & Conflict Resolution (`sync` / `continue`)**: Rebases onto `origin/main` with `diff3` conflict markers, returning structured `CONFLICT_FILES` (exit code `2`) and enforcing marker-free `continue` steps.
+4. **Quiet CI Polling & Policy-Aware Merge (`wait-ci`)**: Polls `gh pr checks` with workflow registration grace windows and zero `--watch` terminal spam, supports **Review-Only Mode** and parallel **Subagent Delegation**, and merges using the repo's allowed strategy.
+5. **Non-Disruptive Cleanup (`finish` / `cleanup` / `abort`)**: Stops Windows `fsmonitor` locks, removes merged worktrees and local/remote branches, and fast-forwards `main` in the background without switching away from any active feature branch in your primary checkout.
 
 **Prerequisites**: `git` and authenticated GitHub CLI (`gh auth login`).
 
@@ -80,4 +83,16 @@ Autonomous end-to-end feature delivery using Git worktrees and GitHub PRs:
 ```bash
 # macOS / Linux
 bash ./scripts/setup-skills.sh
+```
+
+## Running Tests
+
+```powershell
+# PowerShell (Windows / macOS / Linux)
+pwsh -NoProfile -ExecutionPolicy Bypass -File ./tests/test-wt-flow.ps1
+```
+
+```bash
+# Bash (macOS / Linux / Git Bash)
+bash ./tests/test-wt-flow.sh
 ```
