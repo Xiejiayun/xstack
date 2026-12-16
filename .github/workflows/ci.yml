@@ -36,3 +36,11 @@ jobs:
       - name: Run Bash wt-flow integration suite
         shell: bash
         run: bash ./tests/test-wt-flow.sh
+
+      - name: Run PowerShell imagegen integration suite
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tests/test-imagegen.ps1
+
+      - name: Run Bash imagegen integration suite
+        shell: bash
+        run: bash ./tests/test-imagegen.sh
