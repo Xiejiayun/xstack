@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-skills:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify setup-skills (PowerShell on Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup-skills.ps1
+
+      - name: Verify setup-skills (Bash on Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash ./scripts/setup-skills.sh
+
+      - name: Run PowerShell wt-flow integration suite
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tests/test-wt-flow.ps1
+
+      - name: Run Bash wt-flow integration suite
+        shell: bash
+        run: bash ./tests/test-wt-flow.sh
