@@ -15,6 +15,7 @@ npx skills add Xiejiayun/xstack -g -y
 
 # Install a specific skill globally
 npx skills add Xiejiayun/xstack --skill worktree-autopilot -g
+npx skills add Xiejiayun/xstack --skill imagegen -g
 
 # Install into the current project only
 npx skills add Xiejiayun/xstack
@@ -38,14 +39,22 @@ npx skills remove worktree-autopilot -g
 ```text
 xstack/
 ├── skills/                         # Canonical skills directory (single source of truth)
+│   ├── imagegen/
+│   │   ├── SKILL.md                # Multi-provider image generation & editing protocol
+│   │   └── scripts/
+│   │       ├── imagegen.mjs        # Zero-dependency Node >=20 core engine
+│   │       ├── imagegen.ps1        # Windows / cross-platform PowerShell helper
+│   │       └── imagegen.sh         # macOS / Linux / Git Bash helper
 │   └── worktree-autopilot/
 │       ├── SKILL.md                # Skill instructions & workflow protocol
 │       └── scripts/
 │           ├── wt-flow.ps1         # Windows / cross-platform PowerShell helper
 │           └── wt-flow.sh          # macOS / Linux / Git Bash helper
-├── tests/                          # Cross-platform integration tests (bare repo + mock gh)
-│   ├── test-wt-flow.ps1            # PowerShell test suite
-│   └── test-wt-flow.sh             # Bash test suite
+├── tests/                          # Cross-platform integration tests (offline mocks)
+│   ├── test-imagegen.ps1           # PowerShell imagegen test suite
+│   ├── test-imagegen.sh            # Bash imagegen test suite
+│   ├── test-wt-flow.ps1            # PowerShell wt-flow test suite
+│   └── test-wt-flow.sh             # Bash wt-flow test suite
 ├── .github/workflows/ci.yml        # Multi-OS CI matrix (Ubuntu, macOS, Windows)
 ├── .agents/skills.json             # Auto-discovery config for Antigravity
 ├── .vscode/settings.json           # Auto-discovery config for VS Code GitHub Copilot
@@ -69,6 +78,16 @@ Autonomous end-to-end feature delivery using Git worktrees and GitHub PRs:
 
 **Prerequisites**: `git` and authenticated GitHub CLI (`gh auth login`).
 
+### `imagegen`
+
+Multi-provider raster image generation and editing (`png`, `webp`, `jpeg`) via a unified cross-platform CLI:
+
+1. **Multi-Provider Auto-Detection (`auto` | `aerial` | `openai-compatible` | `gemini`)**: Automatically probes local `@jiayunxie/aerial` loopback proxy (`http://127.0.0.1:18181`, bypassing `HTTP_PROXY`/`HTTPS_PROXY` and dynamically discovering catalog routes like `gpt-image-2.5-flare`), or falls back seamlessly to OpenAI-compatible gateways (`OPENAI_API_KEY` / `IMAGEGEN_BASE_URL`) and Google Gemini (`GEMINI_API_KEY` / `GOOGLE_API_KEY`).
+2. **Generate & Multi-Image Edit (`generate` / `edit`)**: Supports transparent/opaque backgrounds, `png`/`webp`/`jpeg` output formats, single/multi-image reference uploads (`image` & `image[]` with automatic `400`/`422` fallback), optional PNG alpha inpainting masks, and Gemini `generateContent` `inlineData` inputs/outputs.
+3. **Safe Output & Secret Hygiene**: Defaults to `<os.tmpdir()>/imagegen/` (or `$IMAGEGEN_OUT_DIR`) when `-Out` / `--out` is omitted, enforces exclusive writes (`wx`) unless `-Force` / `--force` is passed, validates PNG/WebP/JPEG magic bytes before saving, and scrubs API keys from `stderr`.
+
+**Prerequisites**: Node.js `>= 20` plus any supported provider (local `aerial`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or custom `IMAGEGEN_BASE_URL`).
+
 ## Cross-Agent Setup (Codex / Antigravity / GitHub Copilot)
 
 - **Antigravity**: Works automatically out of the box via `.agents/skills.json`.
@@ -90,9 +109,11 @@ bash ./scripts/setup-skills.sh
 ```powershell
 # PowerShell (Windows / macOS / Linux)
 pwsh -NoProfile -ExecutionPolicy Bypass -File ./tests/test-wt-flow.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File ./tests/test-imagegen.ps1
 ```
 
 ```bash
 # Bash (macOS / Linux / Git Bash)
 bash ./tests/test-wt-flow.sh
+bash ./tests/test-imagegen.sh
 ```
