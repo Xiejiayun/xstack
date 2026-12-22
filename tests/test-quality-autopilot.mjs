@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { execute } from "../skills/quality-autopilot/scripts/audit.mjs";
+
+const scripts = fileURLToPath(new URL("../skills/quality-autopilot/scripts/", import.meta.url));
+const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).trim();
+const commit = (name) => {
+  writeFileSync("sample.txt", name);
+  git("add", "sample.txt");
+  git("commit", "-m", name);
+  return git("rev-parse", "HEAD");
+};
+
+// Real origin, commits and squash merges. Only the GitHub PR response is a fixture.
+function fixture(t) {
+  const cwd = process.cwd();
+  const root = mkdtempSync(join(tmpdir(), "quality tests "));
+  t.after(() => {
+    process.chdir(cwd);
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const bare = join(root, "origin.git").replaceAll("\\", "/");
+  const repo = join(root, "repo");
+  const dir = join(root, "my audit");
+  const remote = "https://github.com/Example/Toolkit.git";
+  git("init", "--bare", "--initial-branch=main", bare);
+  git("init", "--initial-branch=main", repo);
+  process.chdir(repo);
+  git("config", "user.name", "Quality Test");
+  git("config", "user.email", "test@example.org");
+  git("config", "commit.gpgsign", "false");
+  git("remote", "add", "origin", remote);
+  git("config", `url.${bare}.insteadOf`, remote);
+  assert.equal(git("remote", "get-url", "origin"), bare);
+  const base = commit("base");
+  git("push", bare, "main");
+  const pr = { url: "https://github.com/Example/Toolkit/pull/12", baseRefName: "main", state: "OPEN",
+    headRefName: "fix/first", isCrossRepository: false };
+  const audit = (action, ...args) => execute(dir, action, args, (slug, number) => {
+    assert.equal(slug, "example/toolkit");
+    assert.equal(number, "12");
+    return { ...pr };
+  });
+  const add = (id, severity = "P1") => audit("add", id, severity, "CLI", "多行 <title> | path",
+    "Run the CLI\nExpected 1, got 0", "Incorrect exit");
+  const fix = () => {
+    git("switch", "-c", pr.headRefName);
+    pr.headRefOid = commit("first fix");
+  };
+  const read = file => readFileSync(join(dir, file), "utf8");
+  return { audit, add, fix, base, bare, dir, read, pr, root };
+}
+
+test("real Git delivery, restart, head validation, main inclusion and regression evidence", t => {
+  const { audit, add, fix, base, bare, dir, read, pr } = fixture(t);
+  assert.equal(audit("init").limit, 200);
+  assert.throws(() => audit("init"));
+  assert.equal(audit("status").base, base);
+  assert.throws(() => add("bad", "P9"), /Severity/);
+  add("LOW", "P3");
+  add("FIRST");
+  assert.throws(() => add("FIRST"), /unique/);
+  assert.throws(() => audit("reserve", "LOW", "checks"), /priority/);
+  assert.throws(() => audit("reserve", "FIRST", "checks"), /fix branch/);
+  fix();
+  const booked = audit("reserve", "FIRST", "red then green");
+  assert.equal(booked.used, 1);
+  // Simulate a restart after creating the PR but before recording its number.
+  assert.deepEqual(execute(dir, "status"), booked);
+  assert.throws(() => audit("reserve", "LOW", "checks"), /previous/);
+  assert.throws(() => audit("defer", "FIRST", "ignore"), /queued/);
+  for (const [field, value] of Object.entries({ isCrossRepository: true, headRefName: "fix/other",
+    headRefOid: base, baseRefName: "other", url: "https://github.com/Else/Repo/pull/12" })) {
+    const old = pr[field];
+    pr[field] = value;
+    assert.throws(() => audit("pr", "12"), /match/);
+    pr[field] = old;
+  }
+  assert.equal(audit("pr", "12", "pending approval").active.state, "open");
+  audit("report");
+  assert.match(read("unresolved.md"), /pending approval/);
+  assert.throws(() => audit("pr", "13"), /number/);
+  pr.headRefOid = commit("updated fix");
+  assert.throws(() => audit("pr", "12"), /match/);
+  assert.equal(audit("revise", "second verification").active.evidence, undefined);
+  assert.equal(audit("pr", "12").used, 1);
+  git("switch", "main");
+  git("merge", "--squash", "fix/first");
+  git("commit", "-m", "squashed");
+  pr.state = "MERGED";
+  pr.mergeCommit = { oid: git("rev-parse", "HEAD") };
+  assert.throws(() => audit("pr", "12"), /CI evidence/);
+  assert.equal(audit("pr", "12", "CI passed").next, "refresh");
+  assert.throws(() => audit("refresh"), /unconfirmed on main/);
+  assert.equal(audit("report").merged, 0);
+  assert.match(read("unresolved.md"), /awaiting-main/);
+  git("push", bare, "main");
+  assert.equal(audit("refresh").merged, 1);
+  audit("dismiss", "LOW", "Fixed by the same upstream change.");
+  assert.throws(() => audit("review", "skim"), /E2E/);
+  assert.equal(audit("e2e", "fail", "test", "regression").next, "review");
+  assert.equal(audit("review", "interactions").next, "blocked");
+  audit("e2e", "pass", "test", "verified after fixture repair");
+  assert.equal(audit("review", "CLI and output files").next, "complete");
+  audit("report");
+  assert.match(read("resolved.md"), /second verification/);
+  assert.ok(read("resolved.md").includes(pr.mergeCommit.oid));
+  assert.ok(read("resolved.md").includes(pr.url));
+  assert.doesNotMatch(read("resolved.md"), /<title>/);
+  assert.match(read("unresolved.md"), /Fixed by the same upstream change/);
+  assert.equal(JSON.parse(read("run.json")).rounds.length, 2);
+});
+
+test("closed PRs count, retries cannot exceed the budget and reports survive a lock", t => {
+  const { audit, add, fix, dir, read, pr } = fixture(t);
+  for (const value of ["0", "201", "1.5", "2x", "-3"]) {
+    assert.throws(() => audit("init", value), /1\.\.200/);
+  }
+  audit("init", "1");
+  add("A");
+  add("B");
+  fix();
+  audit("reserve", "A", "local OK");
+  pr.state = "CLOSED";
+  assert.equal(audit("pr", "12", "owner declined").next, "refresh");
+  assert.throws(() => audit("reserve", "B", "checks"), /previous/);
+  git("switch", "main");
+  audit("refresh");
+  audit("resume", "A");
+  assert.throws(() => audit("reserve", "A", "again"), /limit/);
+  audit("defer", "A", "Needs maintainer input");
+  audit("e2e", "pass", "test", "ok");
+  assert.equal(audit("review", "full review").next, "limit");
+  assert.deepEqual(audit("report").latestE2E, { result: "pass", sha: git("rev-parse", "HEAD") });
+  assert.match(read("unresolved.md"), /owner declined/);
+  assert.match(read("unresolved.md"), /Needs maintainer input/);
+  assert.match(read("unresolved.md"), /closed/);
+  assert.doesNotMatch(read("resolved.md"), /pull\/12/);
+  const saved = read("run.json");
+  writeFileSync(join(dir, "run.lock"), "another process");
+  assert.throws(() => audit("resume", "A"), /EEXIST/);
+  assert.equal(read("run.json"), saved);
+  assert.equal(read("run.lock"), "another process");
+});
+
+test("stale evidence, dirty checkouts, unavailable E2E and repository mix-ups", t => {
+  const { audit, base, bare, read } = fixture(t);
+  audit("init");
+  audit("e2e", "pass", "smoke", "OK");
+  audit("review", "CLI");
+  commit("concurrent work");
+  git("push", bare, "main");
+  git("switch", "--detach", base);
+  assert.throws(() => audit("e2e", "pass", "smoke", "OK"), /moved/);
+  assert.equal(audit("refresh").next, "e2e");
+  assert.throws(() => audit("e2e", "pass", "smoke", "OK"), /recorded main/);
+  git("switch", "main");
+  writeFileSync("dirty", "local work");
+  assert.throws(() => audit("e2e", "pass", "smoke", "OK"), /clean/);
+  rmSync("dirty");
+  audit("e2e", "blocked", "smoke", "Missing fixture");
+  assert.equal(audit("review", "static only").next, "blocked");
+  git("remote", "set-url", "origin", "git@github.com:other/repo.git");
+  assert.throws(() => audit("refresh"), /origin/);
+  audit("report");
+  assert.match(read("unresolved.md"), /Missing fixture/);
+});
+
+test("real CLI through a skills junction or symlink can initialize and resume", t => {
+  const { root, dir } = fixture(t);
+  const alias = join(root, "skills link");
+  symlinkSync(scripts, alias, process.platform === "win32" ? "junction" : "dir");
+  const cli = (...args) => execFileSync(process.execPath, [resolve(alias, "audit.mjs"), ...args],
+    { encoding: "utf8", stdio: "pipe" });
+  assert.match(cli("--help"), /RUN_DIRECTORY/);
+  assert.equal(JSON.parse(cli(dir, "init", "3")).limit, 3);
+  assert.equal(JSON.parse(cli(dir, "status")).next, "e2e");
+  assert.throws(() => cli(dir, "e2e", "pass"));
+  assert.equal(JSON.parse(cli(dir, "report")).used, 0);
+});

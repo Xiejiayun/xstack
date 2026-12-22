@@ -19,6 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Exercise the quality audit workflow
+        run: node --test tests/test-quality-autopilot.mjs
+
       - name: Verify setup-skills (PowerShell on Windows)
         if: runner.os == 'Windows'
         shell: pwsh

@@ -15,6 +15,7 @@ npx skills add Xiejiayun/xstack -g -y
 
 # Install a specific skill globally
 npx skills add Xiejiayun/xstack --skill worktree-autopilot -g
+npx skills add Xiejiayun/xstack --skill quality-autopilot --skill worktree-autopilot -g
 npx skills add Xiejiayun/xstack --skill imagegen -g
 
 # Install into the current project only
@@ -45,6 +46,10 @@ xstack/
 │   │       ├── imagegen.mjs        # Zero-dependency Node >=20 core engine
 │   │       ├── imagegen.ps1        # Windows / cross-platform PowerShell helper
 │   │       └── imagegen.sh         # macOS / Linux / Git Bash helper
+│   ├── quality-autopilot/
+│   │   ├── SKILL.md                # Iterative quality review and delivery
+│   │   ├── references/             # Review guide and runbook
+│   │   └── scripts/audit.mjs       # Resumable journal and Markdown reports
 │   └── worktree-autopilot/
 │       ├── SKILL.md                # Skill instructions & workflow protocol
 │       └── scripts/
@@ -53,6 +58,7 @@ xstack/
 ├── tests/                          # Cross-platform integration tests (offline mocks)
 │   ├── test-imagegen.ps1           # PowerShell imagegen test suite
 │   ├── test-imagegen.sh            # Bash imagegen test suite
+│   ├── test-quality-autopilot.mjs  # Offline delivery and recovery tests
 │   ├── test-wt-flow.ps1            # PowerShell wt-flow test suite
 │   └── test-wt-flow.sh             # Bash wt-flow test suite
 ├── .github/workflows/ci.yml        # Multi-OS CI matrix (Ubuntu, macOS, Windows)
@@ -65,6 +71,16 @@ xstack/
 ```
 
 ## Available Skills
+
+### `quality-autopilot`
+
+[Audit a GitHub repository](skills/quality-autopilot/SKILL.md) from current `main`, rank findings
+by impact and deliver verified fixes one PR at a time with `worktree-autopilot`. Repeat E2E and
+review on refreshed main. The [runbook](skills/quality-autopilot/references/runbook.md) covers
+recovery, the run-wide cap of 200 PRs and separate `resolved.md` and `unresolved.md` reports.
+The journal checks Git and GitHub evidence. Publishing and merging require user authorization.
+
+Requires Node.js 20+, Git, GitHub CLI and the sibling `worktree-autopilot` skill for delivery.
 
 ### `worktree-autopilot`
 
@@ -105,6 +121,10 @@ bash ./scripts/setup-skills.sh
 ```
 
 ## Running Tests
+
+```sh
+node --test tests/test-quality-autopilot.mjs
+```
 
 ```powershell
 # PowerShell (Windows / macOS / Linux)
