@@ -73,6 +73,18 @@ case "$CMD" in
         echo "no checks reported on the 'feat/test' branch" >&2
         exit 1
         ;;
+      unknown)
+        printf '1\t0\t0\t0\t\t\t\n'
+        exit 0
+        ;;
+      named_failure)
+        printf '1\t0\t0\t1\tCI/no checks reported\t\t\n'
+        exit 1
+        ;;
+      pending)
+        printf '1\t1\t0\t0\t\t\tCI/build\n'
+        exit 8
+        ;;
       pending_then_pass)
         echo "pass" > "$STATE_DIR/ci_mode"
         # TOTAL PENDING PASSED FAILED FAILED_NAMES FAILED_LINKS PENDING_NAMES
@@ -212,6 +224,22 @@ CI_FAIL="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" wait-ci 42 --poll 1 --grace 2)" 
 assert_eq "$CI_FAIL_CODE" "3" "wait-ci fail exit 3"
 assert_eq "$(get_kv "$CI_FAIL" CI_STATUS)" "FAIL" "wait-ci FAIL"
 assert_eq "$(get_kv "$CI_FAIL" FAILED_RUN_IDS)" "987654" "wait-ci FAILED_RUN_IDS"
+
+check_ci_mode() {
+  local mode="$1" expected="$2" grace="$3" code=0
+  echo "$mode" > "$STATE_DIR/ci_mode"
+  CI_OUT="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" wait-ci 42 --timeout 0 --grace "$grace" --poll 1)" || code=$?
+  assert_eq "$code" "$expected" "wait-ci $mode (grace $grace)"
+}
+check_ci_mode unknown 1 0
+check_ci_mode named_failure 3 0
+assert_eq "$(get_kv "$CI_OUT" FAILED_CHECKS)" "CI/no checks reported" "name is data"
+check_ci_mode pending 4 0
+assert_eq "$(get_kv "$CI_OUT" PENDING_CHECKS)" "CI/build" "pending name after empty TSV fields"
+check_ci_mode none 4 30
+assert_eq "$(get_kv "$CI_OUT" CI_STATUS)" "TIMEOUT" "timeout during registration"
+check_ci_mode none 0 0
+assert_eq "$(get_kv "$CI_OUT" CI_STATUS)" "NO_CHECKS" "registration complete"
 
 # Test 5: finish (preserves active branch feat/user-wip-branch in MAIN_ROOT)
 echo "[5/6] Testing finish non-disruptive branch preservation..."

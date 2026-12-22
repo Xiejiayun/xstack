@@ -662,40 +662,46 @@ switch ($Action) {
 
     'wait-ci' {
         if ([string]::IsNullOrWhiteSpace($Pr)) { Fail "Missing required parameter: -Pr" }
-        if ($PollSeconds -lt 1) { $PollSeconds = 5 }
+        if ($TimeoutSeconds -lt 0 -or $InitialGraceSeconds -lt 0 -or $PollSeconds -lt 1) {
+            Fail "Timeout and grace must be nonnegative. Poll interval must be positive."
+        }
 
         $mainRoot = Get-PrimaryRepoRoot
         $hasWorkflows = Test-HasWorkflows $mainRoot
-        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        $graceDeadline = (Get-Date).AddSeconds($(if ($hasWorkflows) { $InitialGraceSeconds } else { 5 }))
+        $start = Get-Date
+        $deadline = $start.AddSeconds($TimeoutSeconds)
+        $graceDeadline = $start.AddSeconds($(if ($hasWorkflows) { $InitialGraceSeconds } else { 5 }))
 
         Push-Location -LiteralPath $mainRoot
         try {
             while ($true) {
                 $res = Invoke-Gh @('pr', 'checks', $Pr, '--json', 'bucket,name,link,workflow,state') -AllowFailure
 
-                if ($res.Combined -match 'no checks reported') {
-                    if ((Get-Date) -lt $graceDeadline) {
-                        Start-Sleep -Seconds ([Math]::Min(3, $PollSeconds))
-                        continue
-                    }
-                    Write-Output "CI_STATUS=NO_CHECKS"
-                    Write-Output "TOTAL_CHECKS=0"
-                    Write-Output "PASSED_COUNT=0"
-                    Write-Output "FAILED_COUNT=0"
-                    Write-Output "FAILED_CHECKS="
-                    Write-Output "FAILED_RUN_IDS="
-                    exit 0
+                $noChecks = $res.ExitCode -eq 1 -and -not $res.Output -and
+                    $res.Stderr -match '(?m)^no checks reported(?: on .*)?\r?$'
+                if ($noChecks) {
+                    $checks = @()
                 }
-
-                if ([string]::IsNullOrWhiteSpace($res.Output)) {
+                elseif ($res.Output.StartsWith('[') -and $res.ExitCode -in @(0, 1, 8)) {
+                    $checks = @($res.Output | ConvertFrom-Json)
+                }
+                else {
                     Fail "gh pr checks '$Pr' failed (exit $($res.ExitCode)):`n$($res.Combined)"
                 }
-
-                $checks = @($res.Output | ConvertFrom-Json)
                 if ($checks.Count -eq 0) {
-                    if ((Get-Date) -lt $graceDeadline) {
-                        Start-Sleep -Seconds ([Math]::Min(3, $PollSeconds))
+                    if (-not $noChecks -and $res.ExitCode -ne 0) { Fail "No usable check results for '$Pr'." }
+                    $now = Get-Date
+                    if ($deadline -lt $graceDeadline -and $now -ge $deadline) {
+                        Write-Output "CI_STATUS=TIMEOUT"
+                        Write-Output "TOTAL_CHECKS=0"
+                        Write-Output "PENDING_COUNT=0"
+                        Write-Output "PENDING_CHECKS="
+                        exit 4
+                    }
+                    if ($now -lt $graceDeadline) {
+                        $until = if ($deadline -lt $graceDeadline) { $deadline } else { $graceDeadline }
+                        $interval = [Math]::Min(3, $PollSeconds) * 1000.0
+                        Start-Sleep -Milliseconds ([Math]::Ceiling([Math]::Min(($until - $now).TotalMilliseconds, $interval)))
                         continue
                     }
                     Write-Output "CI_STATUS=NO_CHECKS"
@@ -710,6 +716,10 @@ switch ($Action) {
                 $pending = @($checks | Where-Object { $_.bucket -eq 'pending' })
                 $failed = @($checks | Where-Object { $_.bucket -in @('fail', 'cancel') })
                 $passed = @($checks | Where-Object { $_.bucket -in @('pass', 'skipping') })
+                if ($pending.Count + $failed.Count + $passed.Count -ne $checks.Count -or
+                    ($passed.Count -eq $checks.Count -and $res.ExitCode -ne 0)) {
+                    Fail "Unexpected check status from gh. Refusing to report success."
+                }
 
                 if ($pending.Count -eq 0) {
                     if ($failed.Count -gt 0) {
@@ -735,7 +745,8 @@ switch ($Action) {
                     exit 0
                 }
 
-                if ((Get-Date) -ge $deadline) {
+                $remaining = ($deadline - (Get-Date)).TotalMilliseconds
+                if ($remaining -le 0) {
                     $pendingNames = @($pending | ForEach-Object { if ($_.workflow) { "$($_.workflow)/$($_.name)" } else { "$($_.name)" } })
                     Write-Output "CI_STATUS=TIMEOUT"
                     Write-Output "TOTAL_CHECKS=$($checks.Count)"
@@ -744,7 +755,7 @@ switch ($Action) {
                     exit 4
                 }
 
-                Start-Sleep -Seconds $PollSeconds
+                Start-Sleep -Milliseconds ([Math]::Ceiling([Math]::Min($remaining, $PollSeconds * 1000.0)))
             }
         }
         finally {
