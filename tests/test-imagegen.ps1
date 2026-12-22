@@ -191,6 +191,12 @@ const server = http.createServer(async (req, res) => {
     mode,
   });
 
+  if (req.method === "GET" && u.pathname.endsWith("/models") && mode.startsWith("catalog_")) {
+    res.writeHead(mode === "catalog_down" ? 503 : 200, { "Content-Type": "application/json" });
+    res.end(mode === "catalog_bad" ? "not JSON" : JSON.stringify({ data: [], models: [] }));
+    return;
+  }
+
   // 1. Aerial /health
   if (req.method === "GET" && u.pathname === "/health") {
     if (mode === "port_conflict") {
@@ -609,6 +615,21 @@ closedProbe.listen(0, "127.0.0.1", () => {
     }
     $unreachableRes = Run-Ig $noProviderEnv @('preflight')
     Assert-Eq "$($unreachableRes.ExitCode)" "2" "unreachable with no fallback keys exits with 2"
+
+    foreach ($provider in @('openai-compatible', 'gemini')) {
+        $testEnv = @{ IMAGEGEN_API_KEY = $secretOpenAiKey }
+        $offline = Run-Ig $testEnv @('preflight', '-Provider', $provider, '-BaseUrl', $closedOrigin)
+        Assert-Eq "$($offline.ExitCode)" "2" "$provider unreachable" $offline.Stderr
+        Assert-NotContains $offline.Stdout "READY" "unreachable provider"
+        foreach ($mode in @('catalog_down', 'catalog_bad', 'catalog_empty')) {
+            [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), $mode, $utf8NoBom)
+            $probe = Run-Ig $testEnv @('preflight', '-Provider', $provider, '-BaseUrl', $mockOrigin)
+            $expected = if ($mode -eq 'catalog_empty') { 3 } else { 5 }
+            Assert-Eq "$($probe.ExitCode)" "$expected" "$provider $mode" $probe.Stderr
+            Assert-NotContains $probe.Stdout "READY" "catalog check failed"
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
 
     # 6d. Port conflict on explicit --provider aerial -> exit 2
     [System.IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'port_conflict', $utf8NoBom)

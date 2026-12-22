@@ -48,6 +48,7 @@ Subcommands (`IG` = script invocation above; `stdout` emits deterministic `KEY=V
   - PowerShell: `IG preflight [-Provider <auto|aerial|openai-compatible|gemini>] [-BaseUrl "<url>"] [-ConfigDir "<dir>"]`
   - Bash: `IG preflight [--provider <auto|aerial|openai-compatible|gemini>] [--base-url "<url>"] [--config-dir "<dir>"]`
   - Outputs `PROVIDER`, `PROVIDER_STATUS=READY`, `ENDPOINT_BASE`, `AUTH_PRESENT`, `AVAILABLE_PROVIDERS`, `IMAGE_GENERATION_MODELS`, `IMAGE_EDIT_MODELS`, `DEFAULT_GENERATION_MODEL`, `DEFAULT_EDIT_MODEL`.
+  - Readiness requires a reachable, well-formed model catalog. Supply `--model` if the catalog omits a supported image model. With gateways that lack a catalog endpoint, an explicit OpenAI-compatible model still works for direct generation and editing.
 - `generate`:
   - PowerShell: `IG generate -Prompt "<text>" [-PromptFile "<file>"] [-Out "<path>"] [-Provider <p>] [-Model "<id>"] [-Size "<WxH|auto>"] [-Quality <low|medium|high|auto>] [-Background <transparent|opaque|auto>] [-OutputFormat <png|webp|jpeg>] [-OutputCompression <1..100>] [-N <1..10>] [-BaseUrl "<url>"] [-TimeoutSeconds 300] [-Force]`
   - Bash: `IG generate --prompt "<text>" [--prompt-file "<file>"] [--out "<path>"] [--provider <p>] [--model "<id>"] [--size "<WxH|auto>"] [--quality <low|medium|high|auto>] [--background <transparent|opaque|auto>] [--output-format <png|webp|jpeg>] [--output-compression <1..100>] [--n <1..10>] [--base-url "<url>"] [--timeout 300] [--force]`
