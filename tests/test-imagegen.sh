@@ -432,6 +432,17 @@ assert_eq "$IG_CODE" "0" "aerial multi-image fallback edit exit" "$IG_ERR"
 [[ -f "$STATE_DIR/saw_bracket.txt" ]] || { echo "Expected image[] attempt before fallback" >&2; exit 1; }
 assert_eq "$(cat "$STATE_DIR/edit_single_count.txt")" "2" "fallback sent 2 image fields"
 
+# Wrong subcommands must fail before even contacting the provider.
+run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate --image "$IMG1_ARG" --prompt "Use this reference"
+assert_eq "$IG_CODE" "1" "generate rejects ignored reference"
+[[ "$IG_ERR" == *"edit"* ]] || { echo "Missing guidance for reference images" >&2; exit 1; }
+run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate --mask "$MASK_ARG" --prompt "Use mask"
+assert_eq "$IG_CODE" "1" "generate rejects ignored mask"
+run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- edit --prompt "No input"
+assert_eq "$IG_CODE" "1" "edit needs an input"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- edit --image ",," --prompt "No paths"
+assert_eq "$IG_CODE" "1" "empty path list rejected"
+
 # 4. OpenAI-compatible provider (auto fallback when Aerial closed: b64_json & url download)
 echo "[4/6] Testing OpenAI-compatible provider (auto fallback, b64_json & url download)..."
 run_ig \
