@@ -735,6 +735,17 @@ await startImageMock(server, stateDir);
     Assert-Eq "$($format.ExitCode)" '5' 'reject PNG at JPEG path'
     Assert-Eq (Test-Path -LiteralPath $wrong).ToString() 'False' 'incorrect format never saved'
 
+    $autoWrong = Join-Path $tempBase 'wrong-auto'
+    $autoFormat = Run-Ig @{ AERIAL_CONFIG_DIR = $aerialCfgDir; IMAGEGEN_OUT_DIR = $autoWrong } @(
+        'generate', '-Prompt', 'Wrong JPEG', '-OutputFormat', 'jpg')
+    Assert-Eq "$($autoFormat.ExitCode)" '5' 'reject PNG when automatic name needs JPEG' $autoFormat.Stderr
+    Assert-Eq (Test-Path -LiteralPath $autoWrong).ToString() 'False' 'wrong format skipped before directory creation'
+    $dirWrong = New-Item -ItemType Directory -Path (Join-Path $tempBase 'wrong-dir')
+    $dirFormat = Run-Ig $geminiEnv @('generate', '-Provider', 'gemini', '-Prompt', 'Wrong WebP',
+        '-OutputFormat', 'webp', '-Out', $dirWrong.FullName)
+    Assert-Eq "$($dirFormat.ExitCode)" '5' 'reject Gemini PNG in WebP output directory' $dirFormat.Stderr
+    Assert-Eq "$(@(Get-ChildItem -LiteralPath $dirWrong.FullName).Count)" '0' 'wrong format left directory empty'
+
     Write-Output "ALL PowerShell imagegen tests passed!"
 }
 finally {

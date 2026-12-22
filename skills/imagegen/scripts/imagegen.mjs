@@ -1172,23 +1172,26 @@ function loadInputImagesAndMask(opts) {
   return { loadedImages, maskFile };
 }
 
-function precheckTargetPaths(opts, count, defaultExt) {
+function precheckTargetPaths(opts, { n: count, outputFormat }) {
+  // Automatic names normally follow the response bytes. An explicit format
+  // constrains the entire batch even when there is no destination extension.
+  const plan = { count, requiredFormat: opts.outputFormat ? outputFormat : "" };
   const outArg = opts.out;
   if (!outArg) {
     const baseDir = (process.env.IMAGEGEN_OUT_DIR || "").trim()
       ? path.resolve(process.env.IMAGEGEN_OUT_DIR.trim())
       : path.join(os.tmpdir(), "imagegen");
-    return { mode: "dir", dir: baseDir, count };
+    return { ...plan, mode: "dir", dir: baseDir };
   }
 
   const resolved = path.resolve(outArg);
   const looksLikeDir = /[\\/]$/.test(outArg) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
   if (looksLikeDir) {
-    return { mode: "dir", dir: resolved, count };
+    return { ...plan, mode: "dir", dir: resolved };
   }
 
   const parsed = path.parse(resolved);
-  const ext = parsed.ext ? parsed.ext.replace(/^\./, "") : defaultExt;
+  const ext = parsed.ext ? parsed.ext.replace(/^\./, "") : extFromFormat(outputFormat);
   const targets = [];
   if (count === 1) {
     targets.push(parsed.ext ? resolved : `${resolved}.${ext}`);
@@ -1208,7 +1211,7 @@ function precheckTargetPaths(opts, count, defaultExt) {
     }
   }
 
-  return { mode: "explicit", targets, count };
+  return { ...plan, mode: "explicit", targets };
 }
 
 async function writeVerifiedImages(buffers, targetPlan, force) {
@@ -1223,9 +1226,9 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
     if (!fmt) {
       fail(5, `Upstream response item #${i + 1} failed image magic-byte verification (not a valid PNG, WebP, or JPEG).`);
     }
-    const expected = inferFormatFromOutPath(targetPlan.targets?.[i]);
+    const expected = targetPlan.requiredFormat || inferFormatFromOutPath(targetPlan.targets?.[i]);
     if (expected && expected !== fmt) {
-      fail(5, `Upstream response item #${i + 1} is ${fmt}, but the destination requires ${expected}. No files written.`);
+      fail(5, `Upstream response item #${i + 1} is ${fmt}, but the requested output requires ${expected}. No files written.`);
     }
     return fmt;
   });
@@ -1450,7 +1453,7 @@ async function executeOpenAiStyleAction(ctx, opts) {
   const apiKey = providerApiKey(ctx);
   const model = await resolveActionModel(ctx, opts, apiKey);
   const params = validateAndNormalizeGenerationParams(opts, model);
-  const targetPlan = precheckTargetPaths(opts, params.n, extFromFormat(params.outputFormat));
+  const targetPlan = precheckTargetPaths(opts, params);
   const timeoutMs = opts.timeoutSeconds * 1000;
 
   const authHeaders = {};
@@ -1625,7 +1628,7 @@ async function executeGeminiAction(ctx, opts) {
   const apiKey = providerApiKey(ctx);
   const model = await resolveActionModel(ctx, opts, apiKey);
   const params = validateAndNormalizeGenerationParams(opts, model);
-  const targetPlan = precheckTargetPaths(opts, params.n, extFromFormat(params.outputFormat));
+  const targetPlan = precheckTargetPaths(opts, params);
   const timeoutMs = opts.timeoutSeconds * 1000;
 
   const isImagenPredict = /^imagen-/i.test(model);
