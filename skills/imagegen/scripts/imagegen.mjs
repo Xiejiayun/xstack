@@ -106,7 +106,7 @@ function normalizeFlagName(arg) {
     help: "help",
     h: "help",
   };
-  return aliases[stripped] || null;
+  return Object.hasOwn(aliases, stripped) ? aliases[stripped] : null;
 }
 
 function printHelpAndExit(code = 0) {
@@ -159,7 +159,7 @@ function parseCliArgs(argv) {
   while (i < argv.length) {
     const raw = argv[i];
     if (raw === "--") {
-      i += 1;
+      if (i + 1 < argv.length) fail(1, "Unexpected arguments after '--'.");
       break;
     }
 
@@ -192,6 +192,9 @@ function parseCliArgs(argv) {
     if (flag === "force") {
       if (inlineVal !== undefined) {
         const v = inlineVal.toLowerCase();
+        if (!["true", "1", "yes", "false", "0", "no"].includes(v)) {
+          fail(1, "Invalid --force value. Expected true or false.");
+        }
         opts.force = v === "true" || v === "1" || v === "yes";
       } else {
         opts.force = true;
@@ -200,16 +203,13 @@ function parseCliArgs(argv) {
       continue;
     }
 
-    const nextVal = () => {
-      if (inlineVal !== undefined) return inlineVal;
-      if (i + 1 >= argv.length) {
-        fail(1, `Option '${flagPart}' requires a value.`);
-      }
-      i += 1;
-      return argv[i];
-    };
-
-    const val = nextVal();
+    // A quoted shell token no longer carries its quotes here. Use --name=value
+    // for literal flag-like strings, and leave negative numbers to the validator.
+    const val = inlineVal ?? argv[++i];
+    if (!val?.trim() || (inlineVal === undefined &&
+        (val.startsWith("--") || normalizeFlagName(val.split("=", 1)[0])))) {
+      fail(1, `Option '${flagPart}' requires a value. Use ${flagPart}=<value> for a literal option.`);
+    }
     switch (flag) {
       case "action":
         opts.action = val.toLowerCase().trim();
@@ -224,7 +224,7 @@ function parseCliArgs(argv) {
         opts.promptFile = val;
         break;
       case "image":
-        if (val.trim()) opts.images.push(val.trim());
+        opts.images.push(val.trim());
         break;
       case "mask":
         opts.mask = val.trim();

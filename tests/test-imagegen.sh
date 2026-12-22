@@ -215,6 +215,7 @@ const server = http.createServer(async (req, res) => {
     }
     const parsed = JSON.parse(bodyBuf.toString("utf8"));
     fs.writeFileSync(path.join(stateDir, "last_gen_model.txt"), String(parsed.model || ""));
+    fs.writeFileSync(path.join(stateDir, "last_prompt.txt"), String(parsed.prompt || ""));
 
     if (mode === "policy_400") {
       res.writeHead(400, { "Content-Type": "application/json" });
@@ -375,6 +376,23 @@ assert_eq "$(get_kv "$IG_OUT" PROVIDER)" "aerial" "aerial preflight PROVIDER"
 assert_eq "$(get_kv "$IG_OUT" PROVIDER_STATUS)" "READY" "aerial preflight PROVIDER_STATUS"
 assert_eq "$(get_kv "$IG_OUT" DEFAULT_GENERATION_MODEL)" "gpt-image-2.5-flare" "aerial DEFAULT_GENERATION_MODEL"
 assert_not_contains "$IG_OUT $IG_ERR" "$SECRET_AERIAL_KEY" "no key leak on preflight"
+
+# A missing value must not turn an option into a prompt or a file name.
+for flag in --prompt --out --model --prompt-file -i; do
+  run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate "$flag" --force
+  assert_eq "$IG_CODE" "1" "missing value for $flag" "$IG_ERR"
+  [[ "$IG_ERR" == *"requires a value"* ]] || { echo "Wrong diagnostic: $IG_ERR" >&2; exit 1; }
+done
+for arg in --prompt= --force=typo --out=; do
+  run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate --prompt test "$arg"
+  assert_eq "$IG_CODE" "1" "malformed option $arg" "$IG_ERR"
+done
+run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate --prompt test -- --force
+assert_eq "$IG_CODE" "1" "trailing arguments are not silently discarded" "$IG_ERR"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
+  -- generate --prompt=--force
+assert_eq "$IG_CODE" "0" "explicit option-like prompt" "$IG_ERR"
+assert_eq "$(cat "$STATE_DIR/last_prompt.txt")" "--force" "literal prompt reached the provider"
 
 run_ig \
   "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" \

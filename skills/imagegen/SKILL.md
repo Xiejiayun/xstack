@@ -42,6 +42,9 @@ Resolve relative to this `SKILL.md`:
 - **Windows / PowerShell**: [imagegen.ps1](./scripts/imagegen.ps1) — `pwsh -NoProfile -ExecutionPolicy Bypass -File "<script>" ...` (or `powershell`).
 - **macOS / Linux / Git Bash**: [imagegen.sh](./scripts/imagegen.sh) — `bash "<script>" ...`.
 
+Supply a value for every option except help and force. In Bash or Node use `--prompt=--force`
+to pass a literal flag as text. A separate `--force` after a missing value is an error.
+
 Subcommands (`IG` = script invocation above; `stdout` emits deterministic `KEY=VALUE` lines, `stderr` emits `ERROR:` / `WARNING:`):
 
 - `preflight`:
