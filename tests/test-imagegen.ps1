@@ -288,7 +288,7 @@ const server = http.createServer(async (req, res) => {
       created: 1700000000,
       output_format: parsed.output_format || "png",
       usage: { total_tokens: 120 },
-      data: [{ b64_json: outFmt }],
+      data: Array.from({ length: mode === "extra" ? 2 : 1 }, () => ({ b64_json: outFmt })),
     }));
     return;
   }
@@ -372,7 +372,7 @@ const server = http.createServer(async (req, res) => {
           content: {
             parts: [
               { text: "Generated image" },
-              { inlineData: { mimeType: "image/png", data: pngB64 } },
+              ...Array.from({ length: mode === "extra" ? 2 : 1 }, () => ({ inlineData: { mimeType: "image/png", data: pngB64 } })),
             ],
           },
         },
@@ -494,6 +494,20 @@ closedProbe.listen(0, "127.0.0.1", () => {
     $genWithForce = Run-Ig $aerialEnv @('generate', '-Prompt', 'Overwrite with force', '-Out', $explicitOut, '-Force')
     Assert-Eq "$($genWithForce.ExitCode)" "0" "explicit overwrite with -Force succeeds" $genWithForce.Stderr
 
+    $sibling = Join-Path $tempBase 'explicit/hero-2.png'
+    [IO.File]::WriteAllText($sibling, 'keep')
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'extra', $utf8NoBom)
+    $extra = Run-Ig $aerialEnv @('generate', '-Prompt', 'One hero', '-Out', $explicitOut, '-Force')
+    Assert-Eq $extra.Kv['IMAGE_COUNT'] '1' 'one requested result' $extra.Stderr
+    Assert-Eq ([IO.File]::ReadAllText($sibling)) 'keep' 'untouched sibling'
+    $pair = Run-Ig $aerialEnv @('generate', '-Prompt', 'Pair', '-N', '2', '-Out', (Join-Path $tempBase 'pair.png'))
+    Assert-Eq $pair.Kv['IMAGE_COUNT'] '2' 'exact count' $pair.Stderr
+    Assert-Eq (Test-Path -LiteralPath (Join-Path $tempBase 'pair-2.png')).ToString() 'True' 'second output'
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
+    $short = Run-Ig $aerialEnv @('generate', '-Prompt', 'Short', '-N', '2', '-Out', (Join-Path $tempBase 'short.png'))
+    Assert-Eq "$($short.ExitCode)" '5' 'reject incomplete response'
+    Assert-Eq (Test-Path -LiteralPath (Join-Path $tempBase 'short-1.png')).ToString() 'False' 'no partial result'
+
     # -------------------------------------------------------------------------
     # Test 3: Aerial multipart edit (single image, multi-image image[] -> 400 fallback -> image, PNG mask)
     # -------------------------------------------------------------------------
@@ -558,6 +572,10 @@ closedProbe.listen(0, "127.0.0.1", () => {
     Assert-Eq $gemGen.Kv['MODEL'] 'gemini-2.5-flash-image' 'gemini default model'
     $lastGem1 = Get-Content -LiteralPath (Join-Path $stateDir 'last_gemini.json') -Raw | ConvertFrom-Json
     Assert-Eq "$($lastGem1.inlineCount)" "0" "gemini generate had 0 input images"
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'extra', $utf8NoBom)
+    $gemExtra = Run-Ig $geminiEnv @('generate', '-Provider', 'gemini', '-Prompt', 'One result')
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
+    Assert-Eq $gemExtra.Kv['IMAGE_COUNT'] '1' 'gemini caps extra inline parts' $gemExtra.Stderr
     Assert-Eq "$($lastGem1.aspectRatio)" "3:2" "gemini mapped 1536x1024 to 3:2 aspect ratio"
 
     $gemEdit = Run-Ig $geminiEnv @('edit', '-Provider', 'gemini', '-Image', $img1Path, '-Prompt', 'Gemini restyle')

@@ -243,7 +243,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       created: 1700000000,
       output_format: parsed.output_format || "png",
-      data: [{ b64_json: outFmt }],
+      data: Array.from({ length: mode === "extra" ? 2 : 1 }, () => ({ b64_json: outFmt })),
     }));
     return;
   }
@@ -304,7 +304,7 @@ const server = http.createServer(async (req, res) => {
         {
           finishReason: "STOP",
           content: {
-            parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }],
+            parts: Array.from({ length: mode === "extra" ? 2 : 1 }, () => ({ inlineData: { mimeType: "image/png", data: pngB64 } })),
           },
         },
       ],
@@ -388,6 +388,20 @@ assert_eq "$IG_CODE" "1" "explicit overwrite without --force must exit 1"
 run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Hero 3" --out "$EXPLICIT_OUT" --force
 assert_eq "$IG_CODE" "0" "explicit overwrite with --force succeeds" "$IG_ERR"
 
+printf 'keep' > "$TEMP_BASE/explicit/hero-2.png"
+printf 'extra\n' > "$STATE_DIR/mode.txt"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "One hero" --out "$EXPLICIT_OUT" --force
+assert_eq "$IG_CODE" "0" "extra upstream images ignored" "$IG_ERR"
+assert_eq "$(get_kv "$IG_OUT" IMAGE_COUNT)" "1" "one requested result"
+assert_eq "$(cat "$TEMP_BASE/explicit/hero-2.png")" "keep" "untouched sibling"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Pair" --n 2 --out "$NODE_TEMP_BASE/pair.png"
+assert_eq "$IG_CODE" "0" "exact count" "$IG_ERR"
+[[ -f "$TEMP_BASE/pair-1.png" && -f "$TEMP_BASE/pair-2.png" ]] || { echo "Pair missing" >&2; exit 1; }
+printf 'normal\n' > "$STATE_DIR/mode.txt"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Short" --n 2 --out "$NODE_TEMP_BASE/short.png"
+assert_eq "$IG_CODE" "5" "reject incomplete response"
+[[ ! -f "$TEMP_BASE/short-1.png" ]] || { echo "Partial response written" >&2; exit 1; }
+
 # 3. Aerial multipart edit (single image + mask, and multi-image image[] -> 400 fallback -> image)
 echo "[3/6] Testing Aerial multipart edit (single, multi-image fallback, and mask)..."
 run_ig \
@@ -439,6 +453,11 @@ run_ig \
   -- generate --prompt "Gemini art"
 assert_eq "$IG_CODE" "0" "gemini auto-fallback generate exit" "$IG_ERR"
 assert_eq "$(get_kv "$IG_OUT" PROVIDER)" "gemini" "gemini auto-detected"
+printf 'extra\n' > "$STATE_DIR/mode.txt"
+run_ig "GEMINI_API_KEY=$SECRET_GEMINI_KEY" "GEMINI_BASE_URL=$MOCK_ORIGIN" "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
+  -- generate --provider gemini --prompt "One result"
+printf 'normal\n' > "$STATE_DIR/mode.txt"
+assert_eq "$(get_kv "$IG_OUT" IMAGE_COUNT)" "1" "gemini caps extra inline parts" "$IG_ERR"
 assert_eq "$(cat "$STATE_DIR/gemini_inline_count.txt")" "0" "gemini generate inlineCount=0"
 
 run_ig \

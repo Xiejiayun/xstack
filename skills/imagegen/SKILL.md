@@ -19,6 +19,7 @@ Generate and edit verified raster images (`png`, `webp`, `jpeg`) through a unifi
 3. **Safe file writes & temp defaults**:
    - When `-Out` / `--out` is omitted, images are saved automatically to `<os.tmpdir()>/imagegen/imagegen-<YYYYMMDD-HHmmss>-<rand4>.<ext>` (or `$IMAGEGEN_OUT_DIR`).
    - When `-Out` / `--out` targets an explicit file path, exclusive write (`wx`) is enforced—never overwrite an existing file unless `-Force` / `--force` is passed intentionally.
+   - Only the requested number of images may be saved. Excess results are ignored and short batches fail before writing files, even with `--force`.
 4. **Quota & retry discipline**: Image calls consume provider quota and can take 10–120s. Keep default timeout (`300s`), never blind-retry exit `4` (content-policy/safety blocks), and inspect `stderr` before retrying.
 
 ## Provider Auto-Detection (`auto`)

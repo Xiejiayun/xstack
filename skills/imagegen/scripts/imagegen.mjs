@@ -1166,13 +1166,13 @@ function precheckTargetPaths(opts, count, defaultExt) {
     const baseDir = (process.env.IMAGEGEN_OUT_DIR || "").trim()
       ? path.resolve(process.env.IMAGEGEN_OUT_DIR.trim())
       : path.join(os.tmpdir(), "imagegen");
-    return { mode: "dir", dir: baseDir, ext: defaultExt };
+    return { mode: "dir", dir: baseDir, count };
   }
 
   const resolved = path.resolve(outArg);
   const looksLikeDir = /[\\/]$/.test(outArg) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
   if (looksLikeDir) {
-    return { mode: "dir", dir: resolved, ext: defaultExt };
+    return { mode: "dir", dir: resolved, count };
   }
 
   const parsed = path.parse(resolved);
@@ -1194,10 +1194,13 @@ function precheckTargetPaths(opts, count, defaultExt) {
     }
   }
 
-  return { mode: "explicit", targets };
+  return { mode: "explicit", targets, count };
 }
 
 async function writeVerifiedImages(buffers, targetPlan, force) {
+  if (buffers.length !== targetPlan.count) {
+    fail(5, `Expected ${targetPlan.count} images, received ${buffers.length}. No files written.`);
+  }
   const writtenPaths = [];
   let totalBytes = 0;
   let detectedFormats = new Set();
@@ -1229,11 +1232,6 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
       }
     } else {
       destPath = targetPlan.targets[i];
-      if (!destPath) {
-        // Upstream returned more images than requested n; derive numbered sibling
-        const firstParsed = path.parse(targetPlan.targets[0]);
-        destPath = path.join(firstParsed.dir, `${firstParsed.name}-${i + 1}${firstParsed.ext || `.${extFromFormat(fmt)}`}`);
-      }
       await fsp.mkdir(path.dirname(destPath), { recursive: true });
     }
 
@@ -1600,7 +1598,8 @@ async function executeOpenAiStyleAction(ctx, opts) {
   }
 
   const buffers = [];
-  for (const item of items) {
+  // Discard excess results before allocating buffers or downloading image URLs.
+  for (const item of items.slice(0, params.n)) {
     const buf = await decodeOpenAiImageItem(item, ctx.endpointBase, timeoutMs);
     buffers.push(buf);
   }
@@ -1719,16 +1718,14 @@ async function executeGeminiAction(ctx, opts) {
 
     const predictions = Array.isArray(payload?.predictions) ? payload.predictions : [];
     for (const pred of predictions) {
+      if (buffers.length >= params.n) break;
       const b64 = pred?.bytesBase64Encoded || pred?.b64_json;
       if (typeof b64 === "string" && b64.trim()) {
         buffers.push(Buffer.from(b64.trim(), "base64"));
       }
     }
-    if (buffers.length === 0) {
-      if (predictions.some((p) => p?.raiFilteredReason)) {
-        fail(4, `Gemini Imagen filtered the output for safety: ${predictions.map((p) => p?.raiFilteredReason).filter(Boolean).join("; ")}`);
-      }
-      fail(5, "Gemini Imagen returned zero image predictions.");
+    if (buffers.length < params.n && predictions.some((p) => p?.raiFilteredReason)) {
+      fail(4, `Gemini Imagen filtered the output for safety: ${predictions.map((p) => p?.raiFilteredReason).filter(Boolean).join("; ")}`);
     }
   } else {
     // Gemini generateContent multimodal image generation / editing
@@ -1817,6 +1814,7 @@ async function executeGeminiAction(ctx, opts) {
         }
         const candParts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
         for (const part of candParts) {
+          if (buffers.length >= params.n) break;
           const inline = part?.inlineData || part?.inline_data;
           if (inline && typeof inline.data === "string" && inline.data.trim()) {
             buffers.push(Buffer.from(inline.data.trim(), "base64"));
@@ -1832,10 +1830,7 @@ async function executeGeminiAction(ctx, opts) {
     }
   }
 
-  // Note: If Gemini returned PNG when user didn't pass an explicit conflicting path extension,
-  // targetPlan in explicit mode might have .png while Gemini returned PNG/JPEG/WebP.
-  // Verify magic bytes and write safely.
-  const written = await writeVerifiedImages(buffers.slice(0, Math.max(params.n, buffers.length)), targetPlan, opts.force);
+  const written = await writeVerifiedImages(buffers, targetPlan, opts.force);
   const elapsedMs = Date.now() - startTime;
 
   const kv = [
