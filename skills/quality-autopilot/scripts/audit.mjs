@@ -95,8 +95,10 @@ function recordPr(run, attempt, number, ci, lookup) {
   if (ci) attempt.evidence = ci;
   const item = findIssue(run, attempt.id);
   if (pr.state === "MERGED") {
-    requireThat(ci && /^[0-9a-f]{40}$/.test(pr.mergeCommit?.oid), "Need CI evidence and a merge commit.");
-    attempt.merge = pr.mergeCommit.oid;
+    const merge = pr.mergeCommit?.oid;
+    requireThat(ci && typeof merge === "string" && merge.length === attempt.sha.length && /^[0-9a-f]+$/.test(merge),
+      "Need CI evidence and a full merge commit ID in this repository's object format.");
+    attempt.merge = merge;
     attempt.state = item.state = "awaiting-main";
   } else if (pr.state === "CLOSED") {
     attempt.state = "closed";

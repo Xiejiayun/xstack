@@ -17,7 +17,7 @@ const commit = (name) => {
 };
 
 // Real origin, commits and squash merges. Only the GitHub PR response is a fixture.
-function fixture(t) {
+function fixture(t, objectFormat = "sha1") {
   const cwd = process.cwd();
   const root = mkdtempSync(join(tmpdir(), "quality tests "));
   t.after(() => {
@@ -28,8 +28,9 @@ function fixture(t) {
   const repo = join(root, "repo");
   const dir = join(root, "my audit");
   const remote = "https://github.com/Example/Toolkit.git";
-  git("init", "--bare", "--initial-branch=main", bare);
-  git("init", "--initial-branch=main", repo);
+  const format = `--object-format=${objectFormat}`;
+  git("init", "--bare", format, "--initial-branch=main", bare);
+  git("init", format, "--initial-branch=main", repo);
   process.chdir(repo);
   git("config", "user.name", "Quality Test");
   git("config", "user.email", "test@example.org");
@@ -43,14 +44,14 @@ function fixture(t) {
     headRefName: "fix/first", isCrossRepository: false };
   const audit = (action, ...args) => execute(dir, action, args, (slug, number) => {
     assert.equal(slug, "example/toolkit");
-    assert.equal(number, "12");
+    assert.ok(pr.url.endsWith("/pull/" + number));
     return { ...pr };
   });
   const add = (id, severity = "P1") => audit("add", id, severity, "CLI", "多行 <title> | path",
     "Run the CLI\nExpected 1, got 0", "Incorrect exit");
   const fix = () => {
     git("switch", "-c", pr.headRefName);
-    pr.headRefOid = commit("first fix");
+    pr.headRefOid = commit(pr.headRefName);
   };
   const read = file => readFileSync(join(dir, file), "utf8");
   return { audit, add, fix, base, bare, dir, read, pr, root };
@@ -114,6 +115,40 @@ test("real Git delivery, restart, head validation, main inclusion and regression
   assert.doesNotMatch(read("resolved.md"), /<title>/);
   assert.match(read("unresolved.md"), /Fixed by the same upstream change/);
   assert.equal(JSON.parse(read("run.json")).rounds.length, 2);
+});
+
+test("two consecutive PRs with full SHA-256 IDs and a regression after the first", t => {
+  const { audit, add, fix, bare, pr, read } = fixture(t, "sha256");
+  let last = audit("init", "2");
+  assert.equal(last.base.length, 64);
+  for (const number of ["12", "13"]) {
+    const id = "Q" + number;
+    add(id);
+    pr.headRefName = "fix/issue-" + number;
+    pr.url = "https://github.com/example/toolkit/pull/" + number;
+    pr.state = "OPEN";
+    fix();
+    const reservation = audit("reserve", id, "targeted tests");
+    assert.equal(reservation.active.base, last.base);
+    assert.equal(audit("pr", number).active.state, "open");
+    git("switch", "main");
+    git("merge", "--ff-only", pr.headRefName);
+    git("push", bare, "main");
+    pr.state = "MERGED";
+    const oid = git("rev-parse", "HEAD");
+    pr.mergeCommit = { oid: oid.slice(0, 40) };
+    assert.throws(() => audit("pr", number, "CI passed"), /full merge commit/);
+    pr.mergeCommit = { oid };
+    audit("pr", number, "CI passed");
+    assert.equal(audit("refresh").base, oid);
+    audit("e2e", number === "12" ? "fail" : "pass", "test", "CLI journeys");
+    last = audit("review", "CLI and integration review");
+  }
+  assert.equal(last.next, "complete");
+  assert.equal(last.used, 2);
+  assert.equal(last.merged, 2);
+  audit("report");
+  assert.match(read("resolved.md"), /pull\/13/);
 });
 
 test("closed PRs count, retries cannot exceed the budget and reports survive a lock", t => {
