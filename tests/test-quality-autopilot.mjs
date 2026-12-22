@@ -41,7 +41,8 @@ function fixture(t, objectFormat = "sha1") {
   const base = commit("base");
   git("push", bare, "main");
   const pr = { url: "https://github.com/Example/Toolkit/pull/12", baseRefName: "main", state: "OPEN",
-    headRefName: "fix/first", isCrossRepository: false };
+    headRefName: "fix/first", isCrossRepository: false,
+    statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }] };
   const audit = (action, ...args) => execute(dir, action, args, (slug, number) => {
     assert.equal(slug, "example/toolkit");
     assert.ok(pr.url.endsWith("/pull/" + number));
@@ -71,10 +72,13 @@ test("real Git delivery, restart, head validation, main inclusion and regression
   fix();
   const booked = audit("reserve", "FIRST", "red then green");
   assert.equal(booked.used, 1);
+  assert.equal(booked.created, 0);
+  assert.equal(booked.reserved, 1);
   // Simulate a restart after creating the PR but before recording its number.
   assert.deepEqual(execute(dir, "status"), booked);
   assert.throws(() => audit("reserve", "LOW", "checks"), /previous/);
   assert.throws(() => audit("defer", "FIRST", "ignore"), /queued/);
+  assert.throws(() => audit("solution", "FIRST", "too early"), /confirmed fix/);
   for (const [field, value] of Object.entries({ isCrossRepository: true, headRefName: "fix/other",
     headRefOid: base, baseRefName: "other", url: "https://github.com/Else/Repo/pull/12" })) {
     const old = pr[field];
@@ -83,6 +87,8 @@ test("real Git delivery, restart, head validation, main inclusion and regression
     pr[field] = old;
   }
   assert.equal(audit("pr", "12", "pending approval").active.state, "open");
+  assert.equal(audit("status").created, 1);
+  assert.equal(audit("status").reserved, 0);
   audit("report");
   assert.match(read("unresolved.md"), /pending approval/);
   assert.throws(() => audit("pr", "13"), /number/);
@@ -96,12 +102,22 @@ test("real Git delivery, restart, head validation, main inclusion and regression
   pr.state = "MERGED";
   pr.mergeCommit = { oid: git("rev-parse", "HEAD") };
   assert.throws(() => audit("pr", "12"), /CI evidence/);
+  const checks = pr.statusCheckRollup;
+  for (const bad of [null, [], [{ __typename: "StatusContext", state: "PENDING" }],
+    [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "CANCELLED" }],
+    [...checks, { __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }]]) {
+    pr.statusCheckRollup = bad;
+    assert.throws(() => audit("pr", "12", "CI passed"), /checks/);
+    assert.equal(audit("status").active.state, "open");
+  }
+  pr.statusCheckRollup = [...checks, { __typename: "StatusContext", state: "SUCCESS" }];
   assert.equal(audit("pr", "12", "CI passed").next, "refresh");
   assert.throws(() => audit("refresh"), /unconfirmed on main/);
   assert.equal(audit("report").merged, 0);
   assert.match(read("unresolved.md"), /awaiting-main/);
   git("push", bare, "main");
   assert.equal(audit("refresh").merged, 1);
+  assert.equal(audit("solution", "FIRST", "Stopped writing after cancellation.").resolved, 1);
   audit("dismiss", "LOW", "Fixed by the same upstream change.");
   assert.throws(() => audit("review", "skim"), /E2E/);
   assert.equal(audit("e2e", "fail", "test", "regression").next, "review");
@@ -110,6 +126,7 @@ test("real Git delivery, restart, head validation, main inclusion and regression
   assert.equal(audit("review", "CLI and output files").next, "complete");
   audit("report");
   assert.match(read("resolved.md"), /second verification/);
+  assert.match(read("resolved.md"), /Stopped writing after cancellation/);
   assert.ok(read("resolved.md").includes(pr.mergeCommit.oid));
   assert.ok(read("resolved.md").includes(pr.url));
   assert.doesNotMatch(read("resolved.md"), /<title>/);
@@ -153,8 +170,8 @@ test("two consecutive PRs with full SHA-256 IDs and a regression after the first
 
 test("closed PRs count, retries cannot exceed the budget and reports survive a lock", t => {
   const { audit, add, fix, dir, read, pr } = fixture(t);
-  for (const value of ["0", "201", "1.5", "2x", "-3"]) {
-    assert.throws(() => audit("init", value), /1\.\.200/);
+  for (const value of ["00", "201", "1.5", "2x", "-3"]) {
+    assert.throws(() => audit("init", value), /0\.\.200/);
   }
   audit("init", "1");
   add("A");
@@ -204,6 +221,54 @@ test("stale evidence, dirty checkouts, unavailable E2E and repository mix-ups", 
   assert.throws(() => audit("refresh"), /origin/);
   audit("report");
   assert.match(read("unresolved.md"), /Missing fixture/);
+});
+
+test("zero budget reviews remain read-only and a lower cap cannot reset earlier use", t => {
+  const { audit, add, fix, read } = fixture(t);
+  assert.equal(audit("init", "0").limit, 0);
+  add("ONE");
+  fix();
+  assert.throws(() => audit("reserve", "ONE", "checks"), /limit/);
+  assert.throws(() => audit("limit", "1"), /lower/);
+  git("switch", "main");
+  audit("e2e", "pass", "test", "all OK");
+  assert.equal(audit("review", "read-only").next, "limit");
+  assert.equal(audit("report", "zh").created, 0);
+  assert.match(read("unresolved.md"), /ONE/);
+  assert.match(read("unresolved.md"), /未解决/);
+  assert.doesNotMatch(read("resolved.md"), /ONE/);
+});
+
+test("authorized deliverables consume the same budget without inflating defect totals", t => {
+  const { audit, add, fix, bare, read, pr } = fixture(t);
+  audit("init", "10");
+  audit("deliverable", "DOC", "交付文档");
+  add("DEFECT", "P3");
+  assert.equal(audit("status").queued, "DEFECT");
+  audit("dismiss", "DEFECT", "Already fixed on main.");
+  fix();
+  audit("reserve", "DOC", "markdown links verified");
+  assert.throws(() => audit("limit", "0"), /used/);
+  assert.equal(audit("limit", "1").used, 1);
+  assert.throws(() => audit("limit", "2"), /lower/);
+  git("switch", "main");
+  git("merge", "--ff-only", pr.headRefName);
+  git("push", bare, "main");
+  pr.state = "MERGED";
+  pr.mergeCommit = { oid: git("rev-parse", "HEAD") };
+  pr.statusCheckRollup = [];
+  audit("pr", "12", "NO_CHECKS no workflows apply to this repository");
+  audit("refresh");
+  audit("e2e", "pass", "links", "ok");
+  audit("review", "docs");
+  const final = audit("report", "zh");
+  assert.equal(final.next, "complete");
+  assert.equal(final.created, 1);
+  assert.equal(final.merged, 1);
+  assert.equal(final.resolved, 0);
+  assert.match(read("resolved.md"), /交付文档/);
+  assert.match(read("resolved.md"), /pull\/12/);
+  assert.doesNotMatch(read("unresolved.md"), /交付文档/);
 });
 
 test("real CLI through a skills junction or symlink can initialize and resume", t => {

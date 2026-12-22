@@ -79,8 +79,15 @@ by impact and deliver verified fixes one PR at a time with `worktree-autopilot`.
 review on refreshed main. The [runbook](skills/quality-autopilot/references/runbook.md) covers
 recovery, the run-wide cap of 200 PRs and separate `resolved.md` and `unresolved.md` reports.
 The journal checks Git and GitHub evidence. Publishing and merging require user authorization.
+Use `init 0` for a report-only review. The cap can be lowered mid-run. `report zh` generates
+Chinese reports. Related symptoms, platform fixes and regression tests share a PR.
 
 Requires Node.js 20+, Git, GitHub CLI and the sibling `worktree-autopilot` skill for delivery.
+
+Example request with a small budget
+
+> Use $quality-autopilot to audit main, fix up to three root causes in separate PRs,
+> merge after checks, rerun E2E on the latest main and report any remaining issues.
 
 ### `worktree-autopilot`
 

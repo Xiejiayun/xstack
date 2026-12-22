@@ -24,10 +24,18 @@ Q defer Q2 "Needs a browser fixture. Restore it and rerun keyboard tests."
 Q resume Q2
 ```
 
-`init` defaults to 200. Reuse the same directory for all rounds. Quote each field as one shell
-argument. Use the user's language for evidence. `status` includes the next action, used slots
-(including a reserved one), active PR, latest E2E result and SHA, queued issue and remaining IDs. `run.json` holds the
-evidence. Keep sensitive data, personal paths and raw logs out of all fields.
+`init` accepts 0–200. Use 0 for a report-only review. The default of 200 is the maximum
+for an authorized delivery run. If the user reduces the cap use `Q limit 5` with the new
+total, never below slots already used. To stop new PRs, lower the cap to the current `used`.
+Keep the same directory across rounds. Quote each field as one shell argument. Write
+evidence in the user's language. Keep secrets, personal paths and raw logs out of `run.json`.
+
+`Q status` distinguishes `created` PRs with receipts, `reserved` slots awaiting a receipt,
+and all `used` slots. It includes the active PR, latest E2E SHA and outcome, queued issue,
+remaining IDs and next action. `merged` counts integrated PRs and `resolved` counts fixes.
+For an explicitly requested publication, use `Q deliverable DOC "Publish review reports"`.
+It goes after queued fixes. Use the same reservation and delivery protocol with ID `DOC`.
+It counts against the limit without adding a defect. Local reports never need a PR.
 
 ## One PR
 
@@ -36,20 +44,29 @@ evidence. Keep sensitive data, personal paths and raw logs out of all fields.
 2. Run `WT start`. In that worktree implement, test, commit and `WT sync`. If main advanced,
    refresh the run and retest. `Q reserve Q1 "Before failing, after passing, command + result"`
    records the clean branch and commit, rejects empty/stale work, and consumes one slot.
-3. Push and open exactly one PR as authorized, then `Q pr 123`. Q queries GitHub directly
+3. Push and open exactly one PR as authorized. Use the repository template and
+   `gh pr create --draft` by default, then `Q pr 123`. Q queries GitHub directly
    and checks repository, base, branch and commit. Recheck using the same number after
    any interruption. If a rebase or CI fix changes the head, `Q refresh` and
    `Q revise "New verification"` from the clean updated worktree before pushing again.
    Use `Q pr 123 "Waiting for a required review"` to retain a blocker in the report.
    Revising the verified head clears the prior PR evidence. Never overwrite another contributor's work.
 4. Follow WT's CI and merge protocol. Confirm the checked head is unchanged. Record the
-   outcome using `Q pr 123 "CI passed, run <id>"` or evidence explaining why no checks apply.
+   merged result with `Q pr 123 "CI passed, run <URL>"`. The journal also checks GitHub's
+   status rollup. At least one check must succeed and all other results must be successful,
+   neutral or skipped. Verify required checks separately before merging. If no checks are
+   registered, confirm none apply, then use `Q pr 123 "NO_CHECKS <reason>"` with real evidence.
+   Missing required checks, query errors or pending reviews block delivery.
    A closed unmerged PR is deferred and still counted. For a merged PR, finish cleanup
    only after confirming the recorded branch, worktree and head still match.
 5. Return to the audit checkout, run `Q refresh`, then update the detached checkout as above.
    The run credits a fix only if the merge commit is in fetched main. If main has yet to
    reflect the merge, retry refresh after checking GitHub. Preserve the record if history
    changed and incorporation cannot be established.
+6. Recheck the original failure on refreshed main. Use `Q solution Q1 "Cancel now stops the writer before it opens the output"`
+   to describe a confirmed fix. This adds context to the report and cannot change an issue's
+   state. If the symptom persists, record the failed regression and queue a follow-up with
+   a link to the original PR.
 
 ## Regression and reports
 
@@ -67,9 +84,11 @@ before ending a round. If tests generate tracked artifacts, preserve the logs el
 and use a clean checkout of that same tested SHA to record results. The journal binds
 the attestation to a commit. It does not execute or independently validate test output.
 
-`report` regenerates `resolved.md` and `unresolved.md` in the run directory, even offline
-or during a block. `next=complete` requires current passing E2E and a subsequent review
-with no outstanding findings. A report alone never certifies production readiness.
+`Q report` writes English labels. Use `Q report zh` for Chinese. Both regenerate
+`resolved.md` and `unresolved.md` offline from the last recorded state. Before claiming
+completion, `Q refresh` again and confirm `next=complete`. This requires a current passing
+E2E run, a subsequent review and no outstanding findings. On a limit or blocker, report
+remaining impact and next actions. A report alone never certifies production readiness.
 
 ## Recovery
 
