@@ -117,6 +117,18 @@ switch ($cmd) {
             [Console]::Error.WriteLine("no checks reported on the 'feat/test' branch")
             exit 1
         }
+        elseif ($ciMode -eq 'unknown') {
+            Write-Output '[{"bucket":"other","name":"build","workflow":"CI","link":""}]'
+            exit 0
+        }
+        elseif ($ciMode -eq 'named_failure') {
+            Write-Output '[{"bucket":"fail","name":"no checks reported","workflow":"CI","link":""}]'
+            exit 1
+        }
+        elseif ($ciMode -eq 'pending') {
+            Write-Output '[{"bucket":"pending","name":"build","workflow":"CI","link":""}]'
+            exit 8
+        }
         elseif ($ciMode -eq 'pending_then_pass') {
             Set-Content -Path "$stateDir/ci_mode" -Value "pass"
             Write-Output '[{"bucket":"pending","name":"build","workflow":"CI","link":"https://github.com/example/repo/actions/runs/777/job/1","state":"IN_PROGRESS"}]'
@@ -271,6 +283,18 @@ switch ($cmd) {
     Assert-Eq "$($ciFail.ExitCode)" "3" "wait-ci fail exit 3"
     Assert-Eq $ciFail.Kv['CI_STATUS'] "FAIL" "wait-ci CI_STATUS=FAIL"
     Assert-Eq $ciFail.Kv['FAILED_RUN_IDS'] "987654" "wait-ci FAILED_RUN_IDS"
+
+    function Test-CiMode([string]$Mode, [int]$Expected, [int]$Grace) {
+        Set-Content -LiteralPath "$stateDir/ci_mode" -Value $Mode
+        $result = Run-Wt $mainRepo @('wait-ci', '-Pr', '42', '-TimeoutSeconds', '0', '-InitialGraceSeconds', "$Grace")
+        Assert-Eq "$($result.ExitCode)" "$Expected" "wait-ci $Mode (grace $Grace)" $result.Stderr
+        return $result.Kv
+    }
+    Test-CiMode 'unknown' 1 0 | Out-Null
+    Assert-Eq (Test-CiMode 'named_failure' 3 0)['FAILED_CHECKS'] 'CI/no checks reported' "name is data"
+    Assert-Eq (Test-CiMode 'pending' 4 0)['PENDING_CHECKS'] 'CI/build' "pending name"
+    Assert-Eq (Test-CiMode 'none' 4 30)['CI_STATUS'] 'TIMEOUT' "timeout during registration"
+    Assert-Eq (Test-CiMode 'none' 0 0)['CI_STATUS'] 'NO_CHECKS' "registration complete"
 
     # Test 5: finish (preserves active branch feat/user-wip-branch in MAIN_ROOT while updating local main ref!)
     Write-Output "[5/6] Testing finish non-disruptive branch preservation..."

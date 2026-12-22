@@ -580,7 +580,10 @@ case "$ACTION" in
     done
     PR_REF="${PR_ARG:-${POSITIONAL[0]:-}}"
     [[ -n "$PR_REF" ]] || fail "Usage: wt-flow.sh wait-ci <pr> [--timeout <sec>] [--poll <sec>] [--grace <sec>]"
-    (( POLL_SEC < 1 )) && POLL_SEC=5
+    for seconds in "$TIMEOUT_SEC" "$POLL_SEC" "$GRACE_SEC"; do
+      [[ "$seconds" =~ ^(0|[1-9][0-9]{0,8})$ ]] || fail "Expected a nonnegative duration in seconds."
+    done
+    (( POLL_SEC > 0 )) || fail "Poll interval must be positive."
 
     MAIN_ROOT="$(get_primary_repo_root)"
     assert_preflight "$MAIN_ROOT"
@@ -604,30 +607,31 @@ case "$ACTION" in
       ERR_MSG="$(cat "$ERR_FILE")"
       rm -f "$ERR_FILE"
 
-      if printf '%s\n%s\n' "$OUT" "$ERR_MSG" | grep -qi "no checks reported"; then
-        if (( $(date +%s) < GRACE_DEADLINE )); then
-          sleep "$SHORT_SLEEP"
-          continue
-        fi
-        echo "CI_STATUS=NO_CHECKS"
-        echo "TOTAL_CHECKS=0"
-        echo "PASSED_COUNT=0"
-        echo "FAILED_COUNT=0"
-        echo "FAILED_CHECKS="
-        echo "FAILED_RUN_IDS="
-        exit 0
+      if [[ "$CODE" == 1 && -z "$OUT" ]] && grep -qiE '^no checks reported( on .*)?$' <<< "$ERR_MSG"; then
+        TOTAL=0
+      else
+        [[ -n "$OUT" && "$CODE" =~ ^(0|1|8)$ ]] || fail "gh pr checks '$PR_REF' failed (exit $CODE): $ERR_MSG"
+        # Tabs are IFS whitespace. Use a non-whitespace delimiter so empty names/links stay in place.
+        IFS=$'\x1f' read -r TOTAL PENDING PASSED FAILED FAILED_NAMES FAILED_LINKS PENDING_NAMES <<< "${OUT//$'\t'/$'\x1f'}"
+        for count in "$TOTAL" "$PENDING" "$PASSED" "$FAILED"; do
+          [[ "$count" =~ ^(0|[1-9][0-9]*)$ ]] || fail "Invalid check summary from gh."
+        done
+        (( TOTAL == PENDING + PASSED + FAILED && (PASSED != TOTAL || CODE == 0) )) \
+          || fail "Unexpected check status from gh. Refusing to report success."
       fi
 
-      if [[ -z "$OUT" ]]; then
-        fail "gh pr checks '$PR_REF' failed (exit $CODE): $ERR_MSG"
-      fi
-
-      IFS=$'\t' read -r TOTAL PENDING PASSED FAILED FAILED_NAMES FAILED_LINKS PENDING_NAMES <<< "$OUT"
-      TOTAL="${TOTAL:-0}"; PENDING="${PENDING:-0}"; PASSED="${PASSED:-0}"; FAILED="${FAILED:-0}"
-
+      NOW="$(date +%s)"
       if (( TOTAL == 0 )); then
-        if (( $(date +%s) < GRACE_DEADLINE )); then
-          sleep "$SHORT_SLEEP"
+        if (( DEADLINE < GRACE_DEADLINE && NOW >= DEADLINE )); then
+          echo "CI_STATUS=TIMEOUT"
+          echo "TOTAL_CHECKS=0"
+          echo "PENDING_COUNT=0"
+          echo "PENDING_CHECKS="
+          exit 4
+        fi
+        if (( NOW < GRACE_DEADLINE )); then
+          UNTIL=$(( DEADLINE < GRACE_DEADLINE ? DEADLINE : GRACE_DEADLINE ))
+          sleep "$(( SHORT_SLEEP < UNTIL - NOW ? SHORT_SLEEP : UNTIL - NOW ))"
           continue
         fi
         echo "CI_STATUS=NO_CHECKS"
@@ -661,7 +665,7 @@ case "$ACTION" in
         exit 0
       fi
 
-      if (( $(date +%s) >= DEADLINE )); then
+      if (( NOW >= DEADLINE )); then
         echo "CI_STATUS=TIMEOUT"
         echo "TOTAL_CHECKS=$TOTAL"
         echo "PENDING_COUNT=$PENDING"
@@ -669,7 +673,7 @@ case "$ACTION" in
         exit 4
       fi
 
-      sleep "$POLL_SEC"
+      sleep "$(( POLL_SEC < DEADLINE - NOW ? POLL_SEC : DEADLINE - NOW ))"
     done
     ;;
 
