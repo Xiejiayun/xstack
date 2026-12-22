@@ -94,6 +94,7 @@ switch ($cmd) {
         exit 0
     }
     'repo view' {
+        if ($args[3] -eq 'url') { Write-Output 'https://github.com/example/repo'; exit 0 }
         $mergeMode = if (Test-Path "$stateDir/merge_mode") { (Get-Content "$stateDir/merge_mode" -Raw).Trim() } else { "rebase" }
         $squash = if ($mergeMode -eq 'squash') { 'true' } else { 'false' }
         $rebase = if ($mergeMode -eq 'rebase') { 'true' } else { 'false' }
@@ -102,7 +103,12 @@ switch ($cmd) {
     }
     'pr view' {
         $prState = if (Test-Path "$stateDir/pr_state") { (Get-Content "$stateDir/pr_state" -Raw).Trim() } else { "MERGED" }
-        Write-Output "{`"state`":`"$prState`",`"url`":`"https://github.com/example/repo/pull/42`",`"mergeCommit`":{`"oid`":`"deadbeef12345678`"}}"
+        @{
+            state = $prState; url = 'https://github.com/example/repo/pull/42'
+            headRefName = 'feat/alpha'; baseRefName = 'main'
+            headRefOid = (Get-Content -Raw "$stateDir/pr_head").Trim()
+            isCrossRepository = $false; mergeCommit = @{ oid = 'deadbeef12345678' }
+        } | ConvertTo-Json -Compress
         exit 0
     }
     'pr checks' {
@@ -131,12 +137,12 @@ switch ($cmd) {
         $headBranch = if ($headIdx -ge 0 -and ($headIdx + 1) -lt $args.Count) { $args[$headIdx + 1] } else { '' }
         $reqState = if ($stateIdx -ge 0 -and ($stateIdx + 1) -lt $args.Count) { $args[$stateIdx + 1] } else { '' }
 
-        if ($reqState -eq 'merged' -and $headBranch -eq 'feat/stale-merged') {
-            Write-Output "99"
+        if ($reqState -eq 'merged' -and $headBranch -in @('feat/stale-merged', 'feat/reused')) {
+            git rev-parse origin/main
             exit 0
         }
         if ($reqState -eq 'open' -and $headBranch -eq 'feat/abort-me') {
-            Write-Output "55"
+            Write-Output "55`t$(git rev-parse origin/main)"
             exit 0
         }
         exit 0
@@ -270,6 +276,11 @@ switch ($cmd) {
     Write-Output "[5/6] Testing finish non-disruptive branch preservation..."
     Set-Content -Path "$stateDir/pr_state" -Value "MERGED"
     # Remove untracked .env.local inside worktree or pass -Force (test -Force handling for copied .env.local)
+    git -C $mainRepo rev-parse origin/main | Set-Content "$stateDir/pr_head"
+    $wrongHead = Run-Wt $mainRepo @('finish', '-Pr', '42', '-WorktreePath', $wtAlpha, '-Branch', 'feat/alpha', '-Force')
+    Assert-Eq "$($wrongHead.ExitCode)" "1" "finish rejects stale PR head"
+    Assert-Eq (Test-Path -LiteralPath $wtAlpha).ToString() "True" "mismatched head preserved"
+    git -C $wtAlpha rev-parse HEAD | Set-Content "$stateDir/pr_head"
     $fin = Run-Wt $mainRepo @('finish', '-Pr', '42', '-WorktreePath', $wtAlpha, '-Branch', 'feat/alpha', '-Force')
     Assert-Eq "$($fin.ExitCode)" "0" "finish exit"
     Assert-Eq $fin.Kv['PR_STATE'] "MERGED" "finish PR_STATE"
@@ -292,7 +303,15 @@ switch ($cmd) {
 
     $stStale = Run-Wt $mainRepo @('start', '-Branch', 'feat/stale-merged')
     $stKeep = Run-Wt $mainRepo @('start', '-Branch', 'feat/still-open')
+    $wrongPath = Run-Wt $mainRepo @('abort', '-WorktreePath', $stKeep.Kv['WORKTREE_PATH'], '-Branch', 'feat/stale-merged', '-Force')
+    Assert-Eq "$($wrongPath.ExitCode)" "1" "abort rejects a mismatched worktree and branch"
+    $stReused = Run-Wt $mainRepo @('start', '-Branch', 'feat/reused')
+    Exec-Git @('-C', $stReused.Kv['WORKTREE_PATH'], 'commit', '--allow-empty', '-m', 'work after the old PR')
+    # Preserve a remote branch advanced by a peer since its local head was merged.
+    Exec-Git @('-C', $stReused.Kv['WORKTREE_PATH'], 'push', 'origin', 'HEAD:refs/heads/feat/stale-merged')
     $cl = Run-Wt $mainRepo @('cleanup')
+    Assert-Eq (git -C $originBare rev-parse refs/heads/feat/stale-merged) (git -C $stReused.Kv['WORKTREE_PATH'] rev-parse HEAD) "preserve advanced remote"
+    Assert-Eq (Test-Path -LiteralPath $stReused.Kv['WORKTREE_PATH']).ToString() "True" "reused worktree kept"
     Assert-Eq "$($cl.ExitCode)" "0" "cleanup exit"
     Assert-Eq $cl.Kv['CLEANED_COUNT'] "1" "cleanup CLEANED_COUNT"
     Assert-Eq $cl.Kv['CLEANED_BRANCHES'] "feat/stale-merged" "cleanup CLEANED_BRANCHES"

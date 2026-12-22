@@ -238,6 +238,26 @@ stop_worktree_locks() {
   fi
 }
 
+worktree_head() {
+  local root="$1" path="$2" branch="$3" registered
+  registered="$(find_worktree_for_branch "$root" "$branch")"
+  [[ -n "$registered" && -d "$path" ]] && paths_equal "$(normalize_path "$registered")" "$path" \
+    || fail "No registered worktree at '$path' on branch '$branch'. Refusing cleanup."
+  git -C "$path" rev-parse --verify HEAD
+}
+
+remove_matching_remote() {
+  local root="$1" ref="refs/heads/$2" expected="$3" remote
+  remote="$(git -C "$root" ls-remote --heads origin "$ref")" || return 1
+  [[ -n "$remote" ]] || return 1
+  if [[ "$remote" != "$expected"$'\t'"$ref" ]]; then
+    warn "Remote '$ref' has moved. Keeping it."
+    return 1
+  fi
+  git -C "$root" push "--force-with-lease=$ref:$expected" origin ":$ref" >/dev/null 2>&1 \
+    || { warn "Could not remove remote '$ref'. Check its current head."; return 1; }
+}
+
 remove_registered_worktree() {
   local main_root="$1" norm_wt="$2" force="$3" check_unmerged="$4" base="$5"
   if ! is_registered_worktree "$main_root" "$norm_wt"; then
@@ -681,23 +701,27 @@ case "$ACTION" in
     ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
 
     cd "$MAIN_ROOT"
-    PR_TSV="$(gh pr view "$PR_REF" --json state,url,mergeCommit -q '[.state, .url, (.mergeCommit.oid // "")] | @tsv')"
-    IFS=$'\t' read -r PR_STATE PR_URL MERGE_COMMIT <<< "$PR_TSV"
+    HEAD_OID="$(worktree_head "$MAIN_ROOT" "$NORM_WT" "$BRANCH")"
+    REPO_URL="$(gh repo view --json url -q .url)"
+    PR_TSV="$(gh pr view "$PR_REF" --json state,url,headRefName,baseRefName,headRefOid,isCrossRepository,mergeCommit \
+      -q '[.state, .url, .headRefName, .baseRefName, .headRefOid, (.isCrossRepository | tostring), (.mergeCommit.oid // "")] | @tsv')"
+    IFS=$'\t' read -r PR_STATE PR_URL PR_HEAD PR_BASE PR_OID PR_FORK MERGE_COMMIT <<< "$PR_TSV"
     [[ "$PR_STATE" == "MERGED" ]] || fail "PR '$PR_REF' is '$PR_STATE' (expected 'MERGED'). Refusing cleanup."
+    [[ -n "$REPO_URL" && "$PR_URL" == "$REPO_URL"/pull/* && "$PR_HEAD" == "$BRANCH" &&
+       "$PR_BASE" == "$BASE_BRANCH" && "$PR_OID" == "$HEAD_OID" && "$PR_FORK" == "false" ]] \
+      || fail "PR '$PR_REF' does not match this repository, base, branch and worktree head. Refusing cleanup."
 
     WORKTREE_REMOVED="$(remove_registered_worktree "$MAIN_ROOT" "$NORM_WT" "$FORCE" "false" "$BASE_BRANCH")"
     git -C "$MAIN_ROOT" worktree prune
 
     LOCAL_DELETED="false"
-    if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    if [[ "$(git -C "$MAIN_ROOT" rev-parse --verify "refs/heads/$BRANCH")" == "$HEAD_OID" ]]; then
       git -C "$MAIN_ROOT" branch -D "$BRANCH" >/dev/null 2>&1
       LOCAL_DELETED="true"
     fi
 
     REMOTE_DELETED="false"
-    if [[ -n "$(git -C "$MAIN_ROOT" ls-remote --heads origin "$BRANCH" 2>/dev/null)" ]]; then
-      git -C "$MAIN_ROOT" push origin --delete "$BRANCH" >/dev/null 2>&1 && REMOTE_DELETED="true"
-    fi
+    if remove_matching_remote "$MAIN_ROOT" "$BRANCH" "$HEAD_OID"; then REMOTE_DELETED="true"; fi
 
     sync_primary_after_merge "$MAIN_ROOT" "$BASE_BRANCH" "$SWITCH_TO_BASE"
 
@@ -738,11 +762,12 @@ case "$ACTION" in
     ! paths_equal "$NORM_WT" "$MAIN_ROOT" || fail "Refusing to remove primary repo root ($MAIN_ROOT)."
 
     cd "$MAIN_ROOT"
+    HEAD_OID="$(worktree_head "$MAIN_ROOT" "$NORM_WT" "$BRANCH")"
     remove_registered_worktree "$MAIN_ROOT" "$NORM_WT" "$FORCE" "true" "$BASE_BRANCH" >/dev/null
     git -C "$MAIN_ROOT" worktree prune
 
     LOCAL_DELETED="false"
-    if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    if [[ "$(git -C "$MAIN_ROOT" rev-parse --verify "refs/heads/$BRANCH")" == "$HEAD_OID" ]]; then
       if [[ "$FORCE" == "true" ]]; then git -C "$MAIN_ROOT" branch -D "$BRANCH" >/dev/null 2>&1; else git -C "$MAIN_ROOT" branch -d "$BRANCH" >/dev/null 2>&1; fi
       LOCAL_DELETED="true"
     fi
@@ -751,14 +776,14 @@ case "$ACTION" in
     REMOTE_DELETED="false"
     if [[ "$INCLUDE_REMOTE" == "true" ]]; then
       if command -v gh >/dev/null 2>&1; then
-        OPEN_PR="$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number // ""' 2>/dev/null || true)"
-        if [[ -n "$OPEN_PR" ]]; then
+        PR_ROW="$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open --json number,headRefOid,isCrossRepository \
+          -q '.[0] | select(.isCrossRepository == false) | [.number,.headRefOid] | @tsv' 2>/dev/null || true)"
+        IFS=$'\t' read -r OPEN_PR OPEN_OID <<< "$PR_ROW"
+        if [[ "$OPEN_PR" =~ ^[0-9]+$ && "$OPEN_OID" == "$HEAD_OID" ]]; then
           gh pr close "$OPEN_PR" >/dev/null 2>&1 && PR_CLOSED="true" || true
         fi
       fi
-      if [[ -n "$(git -C "$MAIN_ROOT" ls-remote --heads origin "$BRANCH" 2>/dev/null)" ]]; then
-        git -C "$MAIN_ROOT" push origin --delete "$BRANCH" >/dev/null 2>&1 && REMOTE_DELETED="true" || true
-      fi
+      if remove_matching_remote "$MAIN_ROOT" "$BRANCH" "$HEAD_OID"; then REMOTE_DELETED="true"; fi
     fi
 
     echo "ABORTED=true"
@@ -801,9 +826,14 @@ case "$ACTION" in
         continue
       fi
 
-      MERGED_NUM="$(gh pr list --head "$BR_ITEM" --state merged --limit 1 --json number -q '.[0].number // ""' 2>/dev/null || true)"
-      if [[ -z "$MERGED_NUM" ]]; then
+      MERGED_OID="$(gh pr list --head "$BR_ITEM" --base "$BASE_BRANCH" --state merged --limit 1 --json headRefOid,isCrossRepository \
+        -q '.[0] | select(.isCrossRepository == false) | .headRefOid // ""' 2>/dev/null || true)"
+      if [[ -z "$MERGED_OID" ]]; then
         SKIPPED_LIST="${SKIPPED_LIST:+$SKIPPED_LIST;}$BR_ITEM(not-merged)"
+        continue
+      fi
+      if [[ ! -d "$NORM_ITEM" || "$(worktree_head "$MAIN_ROOT" "$NORM_ITEM" "$BR_ITEM")" != "$MERGED_OID" ]]; then
+        SKIPPED_LIST="${SKIPPED_LIST:+$SKIPPED_LIST;}$BR_ITEM(head-mismatch)"
         continue
       fi
 
@@ -815,12 +845,10 @@ case "$ACTION" in
       fi
 
       remove_registered_worktree "$MAIN_ROOT" "$NORM_ITEM" "$FORCE" "false" "$BASE_BRANCH" >/dev/null
-      if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BR_ITEM"; then
-        git -C "$MAIN_ROOT" branch -D "$BR_ITEM" >/dev/null 2>&1 || true
+      if [[ "$(git -C "$MAIN_ROOT" rev-parse --verify "refs/heads/$BR_ITEM")" == "$MERGED_OID" ]]; then
+        git -C "$MAIN_ROOT" branch -D "$BR_ITEM" >/dev/null 2>&1
       fi
-      if [[ -n "$(git -C "$MAIN_ROOT" ls-remote --heads origin "$BR_ITEM" 2>/dev/null)" ]]; then
-        git -C "$MAIN_ROOT" push origin --delete "$BR_ITEM" >/dev/null 2>&1 || true
-      fi
+      remove_matching_remote "$MAIN_ROOT" "$BR_ITEM" "$MERGED_OID" || true
       CLEANED_COUNT=$(( CLEANED_COUNT + 1 ))
       CLEANED_LIST="${CLEANED_LIST:+$CLEANED_LIST;}$BR_ITEM"
     done < <(git -C "$MAIN_ROOT" worktree list --porcelain | awk '

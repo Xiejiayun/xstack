@@ -352,6 +352,27 @@ function Stop-WorktreeLocks([string]$NormWt) {
     }
 }
 
+function Get-WorktreeHead([string]$Root, [string]$Path, [string]$Name) {
+    $match = Get-WorktreeEntries $Root | Where-Object { $_.Path -ceq $Path -and $_.Branch -ceq $Name }
+    if (-not $match -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
+        Fail "No registered worktree at '$Path' on branch '$Name'. Refusing cleanup."
+    }
+    return (Invoke-Git @('-C', $Path, 'rev-parse', '--verify', 'HEAD')).Output
+}
+
+function Remove-MatchingRemote([string]$Root, [string]$Name, [string]$Expected) {
+    $ref = "refs/heads/$Name"
+    $remote = Invoke-Git @('-C', $Root, 'ls-remote', '--heads', 'origin', $ref) -AllowFailure
+    if ($remote.ExitCode -ne 0 -or -not $remote.Output) { return $false }
+    if ($remote.Output -cne "$Expected`t$ref") {
+        Write-Warning "Remote '$Name' has moved. Keeping it."
+        return $false
+    }
+    $delete = Invoke-Git @('-C', $Root, 'push', "--force-with-lease=${ref}:$Expected", 'origin', ":$ref") -AllowFailure
+    if ($delete.ExitCode -ne 0) { Write-Warning "Could not remove remote '$Name'. Check its current head." }
+    return ($delete.ExitCode -eq 0)
+}
+
 function Remove-RegisteredWorktree([string]$MainRoot, [string]$NormWt, [switch]$CheckUnmerged, [string]$BaseForAhead, [switch]$AllowForce) {
     $matched = (Get-WorktreeEntries $MainRoot) | Where-Object { $_.Path -ieq $NormWt } | Select-Object -First 1
     if ($null -eq $matched) {
@@ -745,27 +766,29 @@ switch ($Action) {
 
         Set-Location -LiteralPath $mainRoot
 
-        $prInfo = (Invoke-Gh @('pr', 'view', $Pr, '--json', 'state,url,mergeCommit')).Output | ConvertFrom-Json
+        $head = Get-WorktreeHead $mainRoot $normWt $Branch
+        $repoUrl = (Invoke-Gh @('repo', 'view', '--json', 'url', '-q', '.url')).Output
+        $fields = 'state,url,headRefName,baseRefName,headRefOid,isCrossRepository,mergeCommit'
+        $prInfo = (Invoke-Gh @('pr', 'view', $Pr, '--json', $fields)).Output | ConvertFrom-Json
         if ($prInfo.state -ne 'MERGED') {
             Fail "PR '$Pr' is '$($prInfo.state)' (expected 'MERGED'). Refusing cleanup."
+        }
+        if (-not $repoUrl -or -not $prInfo.url.StartsWith("$repoUrl/pull/", [StringComparison]::OrdinalIgnoreCase) -or
+            $prInfo.isCrossRepository -ne $false -or $prInfo.baseRefName -cne $base -or
+            $prInfo.headRefName -cne $Branch -or $prInfo.headRefOid -cne $head) {
+            Fail "PR '$Pr' does not match this repository, base, branch and worktree head. Refusing cleanup."
         }
 
         $worktreeRemoved = Remove-RegisteredWorktree -MainRoot $mainRoot -NormWt $normWt -AllowForce:$Force
         Invoke-Git @('-C', $mainRoot, 'worktree', 'prune') | Out-Null
 
         $localDeleted = $false
-        if ((Invoke-Git @('-C', $mainRoot, 'show-ref', '--verify', '--quiet', "refs/heads/$Branch") -AllowFailure).ExitCode -eq 0) {
+        if ((Invoke-Git @('-C', $mainRoot, 'rev-parse', '--verify', "refs/heads/$Branch")).Output -ceq $head) {
             Invoke-Git @('-C', $mainRoot, 'branch', '-D', $Branch) | Out-Null
             $localDeleted = $true
         }
 
-        $remoteDeleted = $false
-        $remoteRef = Invoke-Git @('-C', $mainRoot, 'ls-remote', '--heads', 'origin', $Branch) -AllowFailure
-        if ($remoteRef.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($remoteRef.Output)) {
-            if ((Invoke-Git @('-C', $mainRoot, 'push', 'origin', '--delete', $Branch) -AllowFailure).ExitCode -eq 0) {
-                $remoteDeleted = $true
-            }
-        }
+        $remoteDeleted = Remove-MatchingRemote $mainRoot $Branch $head
 
         $syncRes = Sync-PrimaryAfterMerge -MainRoot $mainRoot -Base $base -AllowSwitch:$SwitchToBase
         $mergeSha = if ($null -ne $prInfo.mergeCommit -and $prInfo.mergeCommit.oid) { $prInfo.mergeCommit.oid } else { '' }
@@ -795,11 +818,12 @@ switch ($Action) {
         if ($normWt -ieq $mainRoot) { Fail "Refusing to remove primary repo root ($mainRoot)." }
 
         Set-Location -LiteralPath $mainRoot
+        $head = Get-WorktreeHead $mainRoot $normWt $Branch
         Remove-RegisteredWorktree -MainRoot $mainRoot -NormWt $normWt -CheckUnmerged -BaseForAhead $base -AllowForce:$Force | Out-Null
         Invoke-Git @('-C', $mainRoot, 'worktree', 'prune') | Out-Null
 
         $localDeleted = $false
-        if ((Invoke-Git @('-C', $mainRoot, 'show-ref', '--verify', '--quiet', "refs/heads/$Branch") -AllowFailure).ExitCode -eq 0) {
+        if ((Invoke-Git @('-C', $mainRoot, 'rev-parse', '--verify', "refs/heads/$Branch")).Output -ceq $head) {
             Invoke-Git @('-C', $mainRoot, 'branch', $(if ($Force) { '-D' } else { '-d' }), $Branch) | Out-Null
             $localDeleted = $true
         }
@@ -807,18 +831,14 @@ switch ($Action) {
         $prClosed = $false
         $remoteDeleted = $false
         if ($IncludeRemote) {
-            $openPr = Invoke-Gh @('pr', 'list', '--head', $Branch, '--state', 'open', '--json', 'number', '-q', '.[0].number') -AllowFailure
-            if ($openPr.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($openPr.Output)) {
-                if ((Invoke-Gh @('pr', 'close', $openPr.Output) -AllowFailure).ExitCode -eq 0) {
+            $openPr = Invoke-Gh @('pr', 'list', '--head', $Branch, '--base', $base, '--state', 'open',
+                '--json', 'number,headRefOid,isCrossRepository', '-q', '.[0] | select(.isCrossRepository == false) | [.number,.headRefOid] | @tsv') -AllowFailure
+            if ($openPr.ExitCode -eq 0 -and $openPr.Output -cmatch "^([0-9]+)`t$head$") {
+                if ((Invoke-Gh @('pr', 'close', $Matches[1]) -AllowFailure).ExitCode -eq 0) {
                     $prClosed = $true
                 }
             }
-            $remoteRef = Invoke-Git @('-C', $mainRoot, 'ls-remote', '--heads', 'origin', $Branch) -AllowFailure
-            if ($remoteRef.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($remoteRef.Output)) {
-                if ((Invoke-Git @('-C', $mainRoot, 'push', 'origin', '--delete', $Branch) -AllowFailure).ExitCode -eq 0) {
-                    $remoteDeleted = $true
-                }
-            }
+            $remoteDeleted = Remove-MatchingRemote $mainRoot $Branch $head
         }
 
         Write-Output "ABORTED=true"
@@ -843,15 +863,21 @@ switch ($Action) {
 
         foreach ($entry in $entries) {
             if ($entry.Path -ieq $mainRoot) { continue }
-            if (-not $entry.Path.StartsWith($worktreesRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not $entry.Path.StartsWith($worktreesRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal)) { continue }
             if ([string]::IsNullOrWhiteSpace($entry.Branch) -or $entry.Branch -eq $base) {
                 $skippedEntries.Add("$($entry.Path)(detached-or-base)")
                 continue
             }
 
-            $mergedPr = Invoke-Gh @('pr', 'list', '--head', $entry.Branch, '--state', 'merged', '--limit', '1', '--json', 'number', '-q', '.[0].number') -AllowFailure
-            if ($mergedPr.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($mergedPr.Output)) {
+            $mergedPr = Invoke-Gh @('pr', 'list', '--head', $entry.Branch, '--base', $base, '--state', 'merged', '--limit', '1',
+                '--json', 'headRefOid,isCrossRepository', '-q', '.[0] | select(.isCrossRepository == false) | .headRefOid') -AllowFailure
+            if ($mergedPr.ExitCode -ne 0 -or -not $mergedPr.Output) {
                 $skippedEntries.Add("$($entry.Branch)(not-merged)")
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $entry.Path -PathType Container) -or
+                (Get-WorktreeHead $mainRoot $entry.Path $entry.Branch) -cne $mergedPr.Output) {
+                $skippedEntries.Add("$($entry.Branch)(head-mismatch)")
                 continue
             }
 
@@ -864,13 +890,11 @@ switch ($Action) {
             }
 
             Remove-RegisteredWorktree -MainRoot $mainRoot -NormWt $entry.Path -AllowForce:$Force | Out-Null
-            if ((Invoke-Git @('-C', $mainRoot, 'show-ref', '--verify', '--quiet', "refs/heads/$($entry.Branch)") -AllowFailure).ExitCode -eq 0) {
+            $ref = "refs/heads/$($entry.Branch)"
+            if ((Invoke-Git @('-C', $mainRoot, 'rev-parse', '--verify', $ref)).Output -ceq $mergedPr.Output) {
                 Invoke-Git @('-C', $mainRoot, 'branch', '-D', $entry.Branch) | Out-Null
             }
-            $remoteRef = Invoke-Git @('-C', $mainRoot, 'ls-remote', '--heads', 'origin', $entry.Branch) -AllowFailure
-            if ($remoteRef.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($remoteRef.Output)) {
-                Invoke-Git @('-C', $mainRoot, 'push', 'origin', '--delete', $entry.Branch) -AllowFailure | Out-Null
-            }
+            Remove-MatchingRemote $mainRoot $entry.Branch $mergedPr.Output | Out-Null
             $cleanedBranches.Add($entry.Branch)
         }
 
