@@ -265,6 +265,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (mode === "bad_batch") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ b64_json: pngB64 }, { b64_json: "YmFk" }] }));
+      return;
+    }
+
     if (mode === "corrupt_bytes") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
@@ -635,6 +641,18 @@ closedProbe.listen(0, "127.0.0.1", () => {
     $corruptFail = Run-Ig $aerialEnv @('generate', '-Prompt', 'Corrupt image response')
     Assert-Eq "$($corruptFail.ExitCode)" "5" "Corrupt non-image bytes rejected with exit 5"
     [System.IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
+
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'bad_batch', $utf8NoBom)
+    $first = Join-Path $tempBase 'batch-1.png'
+    [IO.File]::WriteAllText($first, 'original')
+    $batch = Run-Ig $aerialEnv @('generate', '-Prompt', 'Batch', '-N', '2', '-Out', (Join-Path $tempBase 'batch.png'), '-Force')
+    Assert-Eq "$($batch.ExitCode)" '5' 'reject corrupt second result'
+    Assert-Eq ([IO.File]::ReadAllText($first)) 'original' 'first destination preserved'
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
+    $wrong = Join-Path $tempBase 'result.jpg'
+    $format = Run-Ig $aerialEnv @('generate', '-Prompt', 'Wrong format', '-Out', $wrong)
+    Assert-Eq "$($format.ExitCode)" '5' 'reject PNG at JPEG path'
+    Assert-Eq (Test-Path -LiteralPath $wrong).ToString() 'False' 'incorrect format never saved'
 
     Write-Output "ALL PowerShell imagegen tests passed!"
 }
