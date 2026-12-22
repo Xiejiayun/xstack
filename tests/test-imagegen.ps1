@@ -146,12 +146,14 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $aerialCfgDir 'api_key'), "$secretAerialKey`n", $utf8NoBom)
 
-    # Write ephemeral local Node HTTP mock server (3 ports: mock Aerial/OpenAI/Gemini + closed port discovery + conflict port)
+    # Both integration suites use the same two-port readiness protocol.
     $mockServerMjs = Join-Path $tempBase 'mock-server.mjs'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'imagegen-listener.mjs') -Destination $tempBase
     $mockServerCode = @'
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { startImageMock } from "./imagegen-listener.mjs";
 
 const stateDir = process.env.MOCK_STATE_DIR;
 const pngB64 = process.env.MOCK_PNG_B64;
@@ -409,20 +411,7 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ error: { message: `Not found: ${u.pathname}` } }));
 });
 
-// Reserve a guaranteed closed port by binding & closing immediately
-const closedProbe = http.createServer();
-closedProbe.listen(0, "127.0.0.1", () => {
-  const closedPort = closedProbe.address().port;
-  closedProbe.close(() => {
-    server.listen(0, "127.0.0.1", () => {
-      const port = server.address().port;
-      fs.writeFileSync(
-        path.join(stateDir, "ports.json"),
-        JSON.stringify({ port, closedPort })
-      );
-    });
-  });
-});
+await startImageMock(server, stateDir);
 '@
     [System.IO.File]::WriteAllText($mockServerMjs, $mockServerCode, $utf8NoBom)
 
@@ -437,21 +426,24 @@ closedProbe.listen(0, "127.0.0.1", () => {
 
     $mockProc = [System.Diagnostics.Process]::Start($psi)
 
-    $portsFile = Join-Path $stateDir 'ports.json'
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $portsFile = Join-Path $stateDir 'ports.txt'
+    $startup = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath $portsFile)) {
         if ($mockProc.HasExited) {
-            throw "Mock server exited prematurely with code $($mockProc.ExitCode)"
+            throw "Mock server exited before startup with code $($mockProc.ExitCode)"
         }
-        if ([DateTime]::UtcNow -gt $deadline) {
-            throw "Timed out waiting for mock HTTP server to start."
+        if ($startup.Elapsed.TotalSeconds -ge 60) {
+            throw "Mock server did not start within 60 seconds"
         }
-        Start-Sleep -Milliseconds 50
+        Start-Sleep -Milliseconds 100
     }
 
-    $portsObj = Get-Content -LiteralPath $portsFile -Raw | ConvertFrom-Json
-    $mockPort = $portsObj.port
-    $closedPort = $portsObj.closedPort
+    $ports = [IO.File]::ReadAllText($portsFile).Trim()
+    if ($ports -notmatch '^(\d+) (\d+)$' -or $Matches[1] -eq $Matches[2]) {
+        throw "Invalid mock port information"
+    }
+    $mockPort = $Matches[1]
+    $closedPort = $Matches[2]
     $mockOrigin = "http://127.0.0.1:$mockPort"
     $closedOrigin = "http://127.0.0.1:$closedPort"
 

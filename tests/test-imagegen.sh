@@ -113,10 +113,12 @@ SECRET_GEMINI_KEY="AIzaSyMockGeminiBashSecret112233"
 printf '%s\n' "$SECRET_AERIAL_KEY" > "$AERIAL_CFG_DIR/api_key"
 
 MOCK_SERVER_MJS="$TEMP_BASE/mock-server.mjs"
+cp "$SCRIPT_DIR/imagegen-listener.mjs" "$TEMP_BASE/"
 cat > "$MOCK_SERVER_MJS" << 'EOF'
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { startImageMock } from "./imagegen-listener.mjs";
 
 const stateDir = process.env.MOCK_STATE_DIR;
 const fixturesDir = process.env.MOCK_FIXTURES_DIR;
@@ -341,30 +343,31 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ error: { message: `Not found: ${u.pathname}` } }));
 });
 
-const closedProbe = http.createServer();
-closedProbe.listen(0, "127.0.0.1", () => {
-  const closedPort = closedProbe.address().port;
-  closedProbe.close(() => {
-    server.listen(0, "127.0.0.1", () => {
-      const port = server.address().port;
-      fs.writeFileSync(path.join(stateDir, "port.txt"), String(port));
-      fs.writeFileSync(path.join(stateDir, "closed_port.txt"), String(closedPort));
-    });
-  });
-});
+await startImageMock(server, stateDir);
 EOF
 
 MOCK_STATE_DIR="$NODE_STATE_DIR" MOCK_FIXTURES_DIR="$NODE_FIXTURES_DIR" node "$(to_node_path "$MOCK_SERVER_MJS")" &
 MOCK_PID=$!
 
-for _ in $(seq 1 100); do
-  [[ -f "$STATE_DIR/port.txt" && -f "$STATE_DIR/closed_port.txt" ]] && break
-  sleep 0.05
+deadline=$((SECONDS + 60))
+while [[ ! -f "$STATE_DIR/ports.txt" ]]; do
+  if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+    code=0
+    wait "$MOCK_PID" || code=$?
+    MOCK_PID=""
+    echo "ERROR: Mock server exited before startup with code $code" >&2
+    exit 1
+  fi
+  if (( SECONDS >= deadline )); then
+    echo "ERROR: Mock server did not start within 60 seconds" >&2
+    exit 1
+  fi
+  sleep 0.1
 done
 
-[[ -f "$STATE_DIR/port.txt" ]] || { echo "ERROR: Mock server failed to start" >&2; exit 1; }
-MOCK_PORT="$(cat "$STATE_DIR/port.txt")"
-CLOSED_PORT="$(cat "$STATE_DIR/closed_port.txt")"
+read -r MOCK_PORT CLOSED_PORT < "$STATE_DIR/ports.txt"
+[[ "$MOCK_PORT" =~ ^[0-9]+$ && "$CLOSED_PORT" =~ ^[0-9]+$ && "$MOCK_PORT" != "$CLOSED_PORT" ]] ||
+  { echo "ERROR: Invalid mock port information" >&2; exit 1; }
 MOCK_ORIGIN="http://127.0.0.1:$MOCK_PORT"
 
 printf '{"host":"127.0.0.1","port":%s}\n' "$MOCK_PORT" > "$AERIAL_CFG_DIR/config.json"
