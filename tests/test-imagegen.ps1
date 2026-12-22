@@ -467,6 +467,12 @@ closedProbe.listen(0, "127.0.0.1", () => {
     Assert-Eq $pre.Kv['DEFAULT_EDIT_MODEL'] 'gpt-image-2.5-flare' 'aerial preflight DEFAULT_EDIT_MODEL'
     Assert-NotContains "$($pre.Stdout)`n$($pre.Stderr)" $secretAerialKey 'aerial preflight no key leak'
 
+    # PowerShell has already bound this as a string. Keep it literal in the Node CLI.
+    $literal = Run-Ig $aerialEnv @('generate', '-Prompt:--force')
+    Assert-Eq "$($literal.ExitCode)" '0' 'explicit option-like prompt' $literal.Stderr
+    $literalRequest = Get-Content -LiteralPath (Join-Path $stateDir 'last_gen.json') -Raw | ConvertFrom-Json
+    Assert-Eq $literalRequest.prompt '--force' 'literal prompt reached the provider'
+
     # Generate without -Out -> saves automatically into IMAGEGEN_OUT_DIR
     $genAuto = Run-Ig $aerialEnv @(
         'generate',

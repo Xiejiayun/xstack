@@ -76,52 +76,42 @@ else {
         $cliArgs.Add($Action)
     }
     if (-not [string]::IsNullOrWhiteSpace($Provider)) {
-        $cliArgs.Add('--provider')
-        $cliArgs.Add($Provider)
+        $cliArgs.Add("--provider=$Provider")
     }
     if (-not [string]::IsNullOrWhiteSpace($Prompt)) {
-        $cliArgs.Add('--prompt')
-        $cliArgs.Add($Prompt)
+        # Pass bound values as a single argument, even for text like "--force".
+        $cliArgs.Add("--prompt=$Prompt")
     }
     if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
-        $cliArgs.Add('--prompt-file')
-        $cliArgs.Add($PromptFile)
+        $cliArgs.Add("--prompt-file=$PromptFile")
     }
     if ($null -ne $Image) {
         foreach ($img in $Image) {
             if (-not [string]::IsNullOrWhiteSpace($img)) {
-                $cliArgs.Add('--image')
-                $cliArgs.Add($img)
+                $cliArgs.Add("--image=$img")
             }
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($Mask)) {
-        $cliArgs.Add('--mask')
-        $cliArgs.Add($Mask)
+        $cliArgs.Add("--mask=$Mask")
     }
     if (-not [string]::IsNullOrWhiteSpace($Out)) {
-        $cliArgs.Add('--out')
-        $cliArgs.Add($Out)
+        $cliArgs.Add("--out=$Out")
     }
     if (-not [string]::IsNullOrWhiteSpace($Model)) {
-        $cliArgs.Add('--model')
-        $cliArgs.Add($Model)
+        $cliArgs.Add("--model=$Model")
     }
     if (-not [string]::IsNullOrWhiteSpace($Size)) {
-        $cliArgs.Add('--size')
-        $cliArgs.Add($Size)
+        $cliArgs.Add("--size=$Size")
     }
     if (-not [string]::IsNullOrWhiteSpace($Quality)) {
-        $cliArgs.Add('--quality')
-        $cliArgs.Add($Quality)
+        $cliArgs.Add("--quality=$Quality")
     }
     if (-not [string]::IsNullOrWhiteSpace($Background)) {
-        $cliArgs.Add('--background')
-        $cliArgs.Add($Background)
+        $cliArgs.Add("--background=$Background")
     }
     if (-not [string]::IsNullOrWhiteSpace($OutputFormat)) {
-        $cliArgs.Add('--output-format')
-        $cliArgs.Add($OutputFormat)
+        $cliArgs.Add("--output-format=$OutputFormat")
     }
     if ($PSBoundParameters.ContainsKey('OutputCompression')) {
         $cliArgs.Add('--output-compression')
@@ -132,12 +122,10 @@ else {
         $cliArgs.Add("$N")
     }
     if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
-        $cliArgs.Add('--base-url')
-        $cliArgs.Add($BaseUrl)
+        $cliArgs.Add("--base-url=$BaseUrl")
     }
     if (-not [string]::IsNullOrWhiteSpace($ConfigDir)) {
-        $cliArgs.Add('--config-dir')
-        $cliArgs.Add($ConfigDir)
+        $cliArgs.Add("--config-dir=$ConfigDir")
     }
     if ($PSBoundParameters.ContainsKey('TimeoutSeconds')) {
         $cliArgs.Add('--timeout')
