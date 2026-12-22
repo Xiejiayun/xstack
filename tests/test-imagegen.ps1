@@ -540,6 +540,17 @@ closedProbe.listen(0, "127.0.0.1", () => {
     Assert-Eq "$($lastEdit1.singleFieldCount)" "1" "single edit sent 1 'image' field"
     Assert-Eq "$($lastEdit1.hasMask)" "True" "single edit sent 'mask' field"
 
+    $maskCases = @(
+        @{ Name = 'RGB'; Code = 1; Data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC' },
+        @{ Name = 'Gray alpha'; Code = 0; Data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII=' },
+        @{ Name = 'Transparent RGB'; Code = 0; Data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAABnRSTlMAAAAAAABupgeRAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC' }
+    )
+    foreach ($maskCase in $maskCases) {
+        [IO.File]::WriteAllBytes($maskPath, [Convert]::FromBase64String($maskCase.Data))
+        $masked = Run-Ig $aerialEnv @('edit', '-Image', $img1Path, '-Mask', $maskPath, '-Prompt', 'Use this mask')
+        Assert-Eq "$($masked.ExitCode)" "$($maskCase.Code)" "$($maskCase.Name) mask validation" $masked.Stderr
+    }
+
     $editMultiOut = Join-Path $tempBase 'edit-multi.png'
     # Test comma-separated multi-image paths via -File (since PowerShell -File binds [string[]] arrays reliably via comma-delimited string or repeated flags)
     $edMulti = Run-Ig $aerialEnv @('edit', '-Image', "$img1Path,$img2Path", '-Prompt', 'Combine two refs', '-Out', $editMultiOut)

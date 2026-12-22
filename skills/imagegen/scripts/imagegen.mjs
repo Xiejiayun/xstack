@@ -945,6 +945,30 @@ function detectImageFormat(buf) {
   return null;
 }
 
+// Inspect transparency metadata only. Never inflate the input just to validate a mask.
+function hasPngTransparency(bytes) {
+  if (bytes.length < 33 || bytes.readUInt32BE(8) !== 13 || bytes.toString("ascii", 12, 16) !== "IHDR") {
+    return false;
+  }
+  const type = bytes[25];
+  let hasAlpha = type === 4 || type === 6; // grayscale + alpha or RGBA
+  for (let offset = 33; offset + 12 <= bytes.length; ) {
+    const length = bytes.readUInt32BE(offset);
+    const next = offset + length + 12;
+    if (next > bytes.length) return false;
+    const chunk = bytes.toString("ascii", offset + 4, offset + 8);
+    if (chunk === "IDAT") return hasAlpha;
+    if (chunk === "IEND") return false;
+    if (chunk === "tRNS") {
+      // A transparent grayscale or RGB value, or a palette with a non-opaque entry.
+      hasAlpha = (type === 0 && length === 2) || (type === 2 && length === 6) ||
+        (type === 3 && length <= 256 && bytes.subarray(offset + 8, next - 4).some(a => a < 255));
+    }
+    offset = next;
+  }
+  return false;
+}
+
 function formatToMime(fmt) {
   switch (fmt) {
     case "png":
@@ -1132,8 +1156,8 @@ function loadInputImagesAndMask(opts) {
     }
     const bytes = fs.readFileSync(absMask);
     const fmt = detectImageFormat(bytes);
-    if (fmt !== "png") {
-      fail(1, `Mask file '${absMask}' must be a valid PNG image with an alpha channel (detected: ${fmt || "unknown"}).`);
+    if (fmt !== "png" || !hasPngTransparency(bytes)) {
+      fail(1, `Mask file '${absMask}' must be a PNG with an alpha channel or PNG transparency (tRNS).`);
     }
     maskFile = {
       path: absMask,
