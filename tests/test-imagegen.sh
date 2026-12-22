@@ -379,7 +379,7 @@ assert_not_contains "$IG_OUT $IG_ERR" "$SECRET_AERIAL_KEY" "no key leak on prefl
 run_ig \
   "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" \
   "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
-  -- generate --prompt "Sticker icon" --size 1536x1536 --background transparent --output-format webp
+  -- generate --prompt "Sticker icon" --size 1536x1536 --background transparent --output-format webp --n 1 --output-compression 90 --timeout 30
 assert_eq "$IG_CODE" "0" "aerial generate auto-out exit" "$IG_ERR"
 assert_eq "$(get_kv "$IG_OUT" STATUS)" "OK" "aerial generate STATUS"
 assert_eq "$(get_kv "$IG_OUT" MODEL)" "gpt-image-2.5-flare" "aerial generate MODEL"
@@ -387,6 +387,11 @@ assert_eq "$(get_kv "$IG_OUT" OUTPUT_FORMAT)" "webp" "aerial generate OUTPUT_FOR
 AUTO_FILE="$(get_kv "$IG_OUT" OUTPUT_FILES)"
 [[ -n "$AUTO_FILE" ]] || { echo "Expected non-empty OUTPUT_FILES" >&2; exit 1; }
 node -e 'const fs=require("node:fs"); if(!fs.existsSync(process.argv[1])) process.exit(1);' "$AUTO_FILE"
+
+for invalid in '--n=1.9' '--n=2x' '--output-compression=80%' '--timeout=30ms' '--timeout=2147484'; do
+  run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- generate --prompt "Invalid" --output-format webp "$invalid"
+  assert_eq "$IG_CODE" "1" "reject $invalid before provider selection" "$IG_ERR"
+done
 
 # 2. Overwrite safety (--out existing fails exit 1 without --force, succeeds with --force)
 echo "[2/6] Testing explicit --out overwrite protection & --force..."
