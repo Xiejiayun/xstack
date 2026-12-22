@@ -125,6 +125,14 @@ function printHelpAndExit(code = 0) {
   process.exit(code);
 }
 
+function parseIntegerOption(flag, raw, max) {
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw.trim()) || !Number.isSafeInteger(value) || value < 1 || value > max) {
+    fail(1, `Invalid --${flag} '${raw}'. Expected an integer from 1 to ${max}.`);
+  }
+  return value;
+}
+
 function parseCliArgs(argv) {
   const opts = {
     action: "",
@@ -139,8 +147,8 @@ function parseCliArgs(argv) {
     quality: "",
     background: "",
     outputFormat: "",
-    outputCompression: "",
-    n: "",
+    outputCompression: undefined,
+    n: 1,
     baseUrl: "",
     configDir: "",
     timeoutSeconds: 300,
@@ -240,10 +248,10 @@ function parseCliArgs(argv) {
         opts.outputFormat = val.toLowerCase().trim();
         break;
       case "output-compression":
-        opts.outputCompression = val.trim();
+        opts.outputCompression = parseIntegerOption(flag, val, 100);
         break;
       case "n":
-        opts.n = val.trim();
+        opts.n = parseIntegerOption(flag, val, 10);
         break;
       case "base-url":
         opts.baseUrl = val.trim();
@@ -251,14 +259,10 @@ function parseCliArgs(argv) {
       case "config-dir":
         opts.configDir = val.trim();
         break;
-      case "timeout": {
-        const parsed = Number.parseInt(val, 10);
-        if (!Number.isFinite(parsed) || parsed <= 0) {
-          fail(1, `Invalid timeout seconds: '${val}'`);
-        }
-        opts.timeoutSeconds = parsed;
+      case "timeout":
+        // Node clamps delays above a signed 32-bit millisecond value to 1 ms.
+        opts.timeoutSeconds = parseIntegerOption(flag, val, Math.floor(0x7fffffff / 1000));
         break;
-      }
       default:
         fail(1, `Unhandled option: '${flag}'`);
     }
@@ -1027,24 +1031,9 @@ function validateAndNormalizeGenerationParams(opts, modelId) {
     fail(1, "Transparent background cannot be saved as JPEG (JPEG has no alpha channel). Use --output-format png or webp.");
   }
 
-  let outputCompression = undefined;
-  if (opts.outputCompression !== "") {
-    const comp = Number.parseInt(opts.outputCompression, 10);
-    if (!Number.isFinite(comp) || comp < 1 || comp > 100) {
-      fail(1, `Invalid --output-compression '${opts.outputCompression}'. Expected integer 1..100.`);
-    }
-    if (outputFormat === "png") {
-      fail(1, "--output-compression is only supported with --output-format webp or jpeg (not png).");
-    }
-    outputCompression = comp;
-  }
-
-  let n = 1;
-  if (opts.n !== "") {
-    n = Number.parseInt(opts.n, 10);
-    if (!Number.isFinite(n) || n < 1 || n > 10) {
-      fail(1, `Invalid --n '${opts.n}'. Expected integer 1..10.`);
-    }
+  const { outputCompression, n } = opts;
+  if (outputCompression !== undefined && outputFormat === "png") {
+    fail(1, "--output-compression is only supported with --output-format webp or jpeg (not png).");
   }
 
   const size = opts.size || "";
@@ -1055,7 +1044,7 @@ function validateAndNormalizeGenerationParams(opts, modelId) {
     }
     const w = Number.parseInt(m[1], 10);
     const h = Number.parseInt(m[2], 10);
-    if (w <= 0 || h <= 0) {
+    if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w <= 0 || h <= 0) {
       fail(1, `Invalid --size '${size}'. Dimensions must be positive integers.`);
     }
     const totalPixels = w * h;

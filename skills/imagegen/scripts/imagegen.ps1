@@ -32,11 +32,12 @@ param(
     [string]$Quality,
     [string]$Background,
     [string]$OutputFormat,
-    [Nullable[int]]$OutputCompression,
-    [Nullable[int]]$N,
+    # Preserve the original token for strict integer validation in the shared CLI.
+    [string]$OutputCompression,
+    [string]$N,
     [string]$BaseUrl,
     [string]$ConfigDir,
-    [int]$TimeoutSeconds = 300,
+    [string]$TimeoutSeconds,
     [switch]$Force,
     [switch]$Help,
 
@@ -122,11 +123,11 @@ else {
         $cliArgs.Add('--output-format')
         $cliArgs.Add($OutputFormat)
     }
-    if ($null -ne $OutputCompression) {
+    if ($PSBoundParameters.ContainsKey('OutputCompression')) {
         $cliArgs.Add('--output-compression')
         $cliArgs.Add("$OutputCompression")
     }
-    if ($null -ne $N) {
+    if ($PSBoundParameters.ContainsKey('N')) {
         $cliArgs.Add('--n')
         $cliArgs.Add("$N")
     }

@@ -474,7 +474,8 @@ closedProbe.listen(0, "127.0.0.1", () => {
         '-Size', '1536x1536',
         '-Quality', 'high',
         '-Background', 'transparent',
-        '-OutputFormat', 'webp'
+        '-OutputFormat', 'webp',
+        '-N', '1', '-OutputCompression', '90', '-TimeoutSeconds', '30'
     )
     Assert-Eq "$($genAuto.ExitCode)" "0" "aerial generate auto-out exit" $genAuto.Stderr
     Assert-Eq $genAuto.Kv['STATUS'] 'OK' 'aerial generate STATUS'
@@ -490,6 +491,14 @@ closedProbe.listen(0, "127.0.0.1", () => {
     Assert-Eq $lastGen.model 'gpt-image-2.5-flare' 'sent model in JSON'
     Assert-Eq $lastGen.size '1536x1536' 'sent size in JSON'
     Assert-Eq $lastGen.background 'transparent' 'sent background in JSON'
+    Assert-Eq "$($lastGen.output_compression)" '90' 'sent integer compression'
+    Assert-Eq "$($lastGen.n)" '1' 'sent integer count'
+
+    foreach ($case in @(@('-N','1.9'), @('-N','2x'), @('-OutputCompression','80%'), @('-TimeoutSeconds','30ms'), @('-TimeoutSeconds','2147484'))) {
+        $invalid = Run-Ig @{ AERIAL_BASE_URL = $closedOrigin } (@('generate','-Prompt','Invalid','-OutputFormat','webp') + $case)
+        Assert-Eq "$($invalid.ExitCode)" '1' "reject $case before provider selection" $invalid.Stderr
+        Assert-Match $invalid.Stderr 'Expected an integer' 'numeric option diagnostic'
+    }
 
     # -------------------------------------------------------------------------
     # Test 2: Overwrite safety (-Out existing fails exit 1 without -Force, succeeds with -Force)
