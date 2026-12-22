@@ -21,6 +21,7 @@ Ship an independent change from latest `main` (or repo default branch) inside `.
 2. **Never bypass protections**: Never pass `--admin` to `gh pr merge` or ignore failing CI unless explicitly told by the user.
 3. **Never pass `-d` / `--delete-branch` to `gh pr merge`** (conflicts with checked-out worktrees). Merge first (`--<RECOMMENDED_MERGE>`), verify `state == "MERGED"`, then run `finish` from `MAIN_ROOT`.
 4. **No premature cleanup**: Never remove the worktree or branch before PR state is confirmed `MERGED` (unless the user asks to abort, or asks for **Review-Only Mode** where the PR stays open).
+5. **Check the cleanup target.** Match the worktree to its branch and the merged PR to the repository, base, branch and local head. Preserve newer commits on reused branches. Force flags never override these checks. Remote deletion uses a lease on the verified commit.
 
 ## Execution Modes
 

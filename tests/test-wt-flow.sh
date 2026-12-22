@@ -47,6 +47,7 @@ case "$CMD" in
     exit 0
     ;;
   "repo view")
+    if [[ "${4:-}" == "url" ]]; then echo "https://github.com/example/repo"; exit 0; fi
     MERGE_MODE="rebase"
     [[ -f "$STATE_DIR/merge_mode" ]] && MERGE_MODE="$(cat "$STATE_DIR/merge_mode")"
     if [[ "$MERGE_MODE" == "squash" ]]; then
@@ -61,7 +62,7 @@ case "$CMD" in
   "pr view")
     PR_STATE="MERGED"
     [[ -f "$STATE_DIR/pr_state" ]] && PR_STATE="$(cat "$STATE_DIR/pr_state")"
-    printf '%s\thttps://github.com/example/repo/pull/42\tdeadbeef12345678\n' "$PR_STATE"
+    printf '%s\thttps://github.com/example/repo/pull/42\tfeat/alpha\tmain\t%s\tfalse\tdeadbeef12345678\n' "$PR_STATE" "$(cat "$STATE_DIR/pr_head")"
     exit 0
     ;;
   "pr checks")
@@ -98,10 +99,10 @@ case "$CMD" in
         *) shift ;;
       esac
     done
-    if [[ "$REQ_STATE" == "merged" && "$HEAD_BR" == "feat/stale-merged" ]]; then
-      echo "99"
+    if [[ "$REQ_STATE" == "merged" && ( "$HEAD_BR" == "feat/stale-merged" || "$HEAD_BR" == "feat/reused" ) ]]; then
+      git rev-parse origin/main
     elif [[ "$REQ_STATE" == "open" && "$HEAD_BR" == "feat/abort-me" ]]; then
-      echo "55"
+      printf '55\t%s\n' "$(git rev-parse origin/main)"
     fi
     exit 0
     ;;
@@ -215,6 +216,12 @@ assert_eq "$(get_kv "$CI_FAIL" FAILED_RUN_IDS)" "987654" "wait-ci FAILED_RUN_IDS
 # Test 5: finish (preserves active branch feat/user-wip-branch in MAIN_ROOT)
 echo "[5/6] Testing finish non-disruptive branch preservation..."
 echo "MERGED" > "$STATE_DIR/pr_state"
+git -C "$MAIN_REPO" rev-parse origin/main > "$STATE_DIR/pr_head"
+if (cd "$MAIN_REPO" && bash "$WT_SCRIPT" finish 42 "$WT_ALPHA" feat/alpha --force) 2>/dev/null; then
+  echo "finish accepted a different PR head" >&2; exit 1
+fi
+[[ -d "$WT_ALPHA" ]] || { echo "Wrong head removed the worktree" >&2; exit 1; }
+git -C "$WT_ALPHA" rev-parse HEAD > "$STATE_DIR/pr_head"
 FIN_OUT="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" finish 42 "$WT_ALPHA" feat/alpha --force)"
 assert_eq "$(get_kv "$FIN_OUT" PR_STATE)" "MERGED" "finish PR_STATE"
 assert_eq "$(get_kv "$FIN_OUT" WORKTREE_REMOVED)" "true" "finish WORKTREE_REMOVED"
@@ -237,7 +244,17 @@ ST_STALE="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" start feat/stale-merged)"
 ST_KEEP="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" start feat/still-open)"
 WT_STALE="$(get_kv "$ST_STALE" WORKTREE_PATH)"
 WT_KEEP="$(get_kv "$ST_KEEP" WORKTREE_PATH)"
+if (cd "$MAIN_REPO" && bash "$WT_SCRIPT" abort "$WT_KEEP" feat/stale-merged --force) 2>/dev/null; then
+  echo "abort accepted a mismatched worktree and branch" >&2; exit 1
+fi
+ST_REUSED="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" start feat/reused)"
+WT_REUSED="$(get_kv "$ST_REUSED" WORKTREE_PATH)"
+git -C "$WT_REUSED" commit --allow-empty -m "work after the old PR" >/dev/null
+# A peer advanced the remote branch after the local head was merged.
+git -C "$WT_REUSED" push origin HEAD:refs/heads/feat/stale-merged >/dev/null 2>&1
 CL_OUT="$(cd "$MAIN_REPO" && bash "$WT_SCRIPT" cleanup)"
+assert_eq "$(git -C "$ORIGIN_BARE" rev-parse refs/heads/feat/stale-merged)" "$(git -C "$WT_REUSED" rev-parse HEAD)" "preserve advanced remote"
+[[ -d "$WT_REUSED" ]] || { echo "cleanup removed new commits on a reused branch" >&2; exit 1; }
 assert_eq "$(get_kv "$CL_OUT" CLEANED_COUNT)" "1" "cleanup CLEANED_COUNT"
 assert_eq "$(get_kv "$CL_OUT" CLEANED_BRANCHES)" "feat/stale-merged" "cleanup CLEANED_BRANCHES"
 [[ ! -d "$WT_STALE" ]] || { echo "Expected stale worktree to be removed" >&2; exit 1; }
