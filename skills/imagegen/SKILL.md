@@ -92,5 +92,6 @@ Verify active provider and model defaults before generating or editing:
 
 ### 3. Generate / Edit & Visually Verify
 1. Run `generate` or `edit` (keep total input images + optional PNG `-Mask` under **30 MiB**).
+   A mask needs a PNG alpha channel or a `tRNS` transparency entry. The CLI checks that metadata before uploading.
 2. Read `OUTPUT_FILES` and `BYTES_WRITTEN` from `stdout`.
 3. In multimodal agent environments, inspect the saved image file (e.g., `read_file` on `OUTPUT_FILES`) to verify composition, text accuracy, and alpha transparency before finishing.

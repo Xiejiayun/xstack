@@ -429,6 +429,18 @@ assert_eq "$IG_CODE" "0" "aerial single edit exit" "$IG_ERR"
 assert_eq "$(cat "$STATE_DIR/edit_single_count.txt")" "1" "single edit field count"
 assert_eq "$(cat "$STATE_DIR/edit_has_mask.txt")" "true" "single edit mask uploaded"
 
+for kind in rgb gray_alpha transparent_rgb; do
+  case "$kind" in
+    rgb) data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC'; expected=1 ;;
+    gray_alpha) data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII='; expected=0 ;;
+    transparent_rgb) data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAABnRSTlMAAAAAAABupgeRAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC'; expected=0 ;;
+  esac
+  node -e 'require("node:fs").writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"))' "$MASK_ARG" "$data"
+  run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
+    -- edit --image "$IMG1_ARG" --mask "$MASK_ARG" --prompt "Use this mask"
+  assert_eq "$IG_CODE" "$expected" "$kind mask validation" "$IG_ERR"
+done
+
 run_ig \
   "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" \
   "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
