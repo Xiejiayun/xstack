@@ -191,6 +191,18 @@ const server = http.createServer(async (req, res) => {
     mode,
   });
 
+  if (mode === "generation_only" && req.method === "GET" && u.pathname.endsWith("/models")) {
+    res.end(JSON.stringify({
+      data: [{ id: "dall-e-3", aerial: { routes: ["image_generation"] } }],
+      models: [{ name: "models/imagen-4.0-generate-001" }],
+    }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/v1beta/models/imagen-4.0-generate-001:predict") {
+    res.end(JSON.stringify({ predictions: [{ bytesBase64Encoded: pngB64 }] }));
+    return;
+  }
+
   if (req.method === "GET" && u.pathname.endsWith("/models") && mode.startsWith("catalog_")) {
     res.writeHead(mode === "catalog_down" ? 503 : 200, { "Content-Type": "application/json" });
     res.end(mode === "catalog_bad" ? "not JSON" : JSON.stringify({ data: [], models: [] }));
@@ -667,6 +679,25 @@ closedProbe.listen(0, "127.0.0.1", () => {
         }
     }
     [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'normal', $utf8NoBom)
+
+    [IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'generation_only', $utf8NoBom)
+    $generationOnly = Run-Ig $aerialEnv @('preflight', '-Model', 'dall-e-3')
+    Assert-Eq "$($generationOnly.ExitCode)" '0' 'Aerial generation-only catalog' $generationOnly.Stderr
+    Assert-Eq $generationOnly.Kv['DEFAULT_GENERATION_MODEL'] 'dall-e-3' 'Aerial explicit generation model'
+    Assert-Eq $generationOnly.Kv['DEFAULT_EDIT_MODEL'] '' 'no Aerial edit model'
+    $noEdit = Run-Ig $aerialEnv @('edit', '-Image', $img1Path, '-Prompt', 'test', '-Model', 'dall-e-3')
+    Assert-Eq "$($noEdit.ExitCode)" '3' 'Aerial missing edit route' $noEdit.Stderr
+    $notAllowed = Run-Ig @{ AERIAL_CONFIG_DIR = $aerialCfgDir; IMAGEGEN_MODEL = 'unknown' } @('preflight')
+    Assert-Eq "$($notAllowed.ExitCode)" '3' 'Aerial unknown configured model'
+    $geminiOnly = Run-Ig $geminiEnv @('preflight', '-Provider', 'gemini', '-Model', 'models/imagen-4.0-generate-001')
+    Assert-Eq $geminiOnly.Kv['DEFAULT_GENERATION_MODEL'] 'imagen-4.0-generate-001' 'Gemini normalized model'
+    Assert-Eq $geminiOnly.Kv['DEFAULT_EDIT_MODEL'] '' 'Imagen lacks edit support'
+    $badPosts = @(Get-Content -LiteralPath (Join-Path $stateDir 'requests.jsonl') | ConvertFrom-Json |
+        Where-Object { $_.mode -eq 'generation_only' -and $_.method -eq 'POST' })
+    Assert-Eq "$($badPosts.Count)" '0' 'unsupported edit was never submitted'
+    $predicted = Run-Ig $geminiEnv @('generate', '-Provider', 'gemini', '-Prompt', 'test')
+    Assert-Eq "$($predicted.ExitCode)" '0' 'default Gemini predict request' $predicted.Stderr
+    Assert-Eq $predicted.Kv['MODEL'] 'imagen-4.0-generate-001' 'Gemini uses the preflight default'
 
     # 6d. Port conflict on explicit --provider aerial -> exit 2
     [System.IO.File]::WriteAllText((Join-Path $stateDir 'mode.txt'), 'port_conflict', $utf8NoBom)

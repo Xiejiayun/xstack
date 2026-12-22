@@ -832,7 +832,7 @@ async function fetchAerialModels(ctx, apiKey) {
   const editModels = [];
 
   for (const m of list) {
-    if (!m || typeof m.id !== "string") continue;
+    if (typeof m?.id !== "string" || !m.id.trim() || m.aerial?.supported === false) continue;
     const routes = Array.isArray(m?.aerial?.routes) ? m.aerial.routes : [];
     const endpoints = Array.isArray(m?.supported_endpoints) ? m.supported_endpoints : [];
     const isGen = routes.includes("image_generation") || endpoints.includes("/v1/images/generations");
@@ -841,7 +841,7 @@ async function fetchAerialModels(ctx, apiKey) {
     if (isEdit) editModels.push(m.id);
   }
 
-  return { genModels, editModels, allModels: list.map((m) => m?.id).filter(Boolean) };
+  return { genModels, editModels };
 }
 
 // Only discovery during a generation request may fall back to a default model.
@@ -879,6 +879,11 @@ async function fetchModelList(ctx, apiKey, { optional = false } = {}) {
   fail(5, `Missing model list in the ${ctx.provider} catalog response.`);
 }
 
+function generationOnly(provider, model) {
+  return (provider === "openai-compatible" && /dall-e-3/i.test(model)) ||
+    (provider === "gemini" && /^imagen-/i.test(model));
+}
+
 async function fetchOpenAiCompatibleModels(ctx, apiKey, options) {
   const list = await fetchModelList(ctx, apiKey, options);
   const genModels = [];
@@ -892,16 +897,14 @@ async function fetchOpenAiCompatibleModels(ctx, apiKey, options) {
     const modality = String(m?.architecture?.modality || m?.capabilities?.type || "").toLowerCase();
     if (routes.includes("image_generation") || modality.includes("image") || imageIdPattern.test(id)) {
       genModels.push(id);
-      if (!/dall-e-3/i.test(id)) {
-        editModels.push(id);
-      }
+      if (!generationOnly(ctx.provider, id)) editModels.push(id);
     }
   }
   return { genModels, editModels };
 }
 
-async function fetchGeminiModels(ctx, apiKey) {
-  const models = await fetchModelList(ctx, apiKey);
+async function fetchGeminiModels(ctx, apiKey, options) {
+  const models = await fetchModelList(ctx, apiKey, options);
   const genModels = [];
   const editModels = [];
   for (const m of models) {
@@ -909,9 +912,7 @@ async function fetchGeminiModels(ctx, apiKey) {
     if (!rawName) continue;
     if (/(image|imagen)/i.test(rawName)) {
       genModels.push(rawName);
-      if (!/^imagen-/i.test(rawName)) {
-        editModels.push(rawName);
-      }
+      if (!generationOnly(ctx.provider, rawName)) editModels.push(rawName);
     }
   }
   return { genModels, editModels };
@@ -1346,128 +1347,98 @@ async function encodeMultipartForm(fields, images, maskFile, imageFieldName, enf
   return { contentType, bodyBuffer };
 }
 
-async function runPreflight(ctx, opts) {
+function providerApiKey(ctx) {
   if (ctx.provider === "aerial") {
-    const apiKey = resolveAerialApiKey(ctx.cfgDir, { allowCliFallback: true });
-    const catalog = await fetchAerialModels(ctx, apiKey);
-    if (catalog.genModels.length === 0 && catalog.editModels.length === 0) {
-      fail(
-        3,
-        `Aerial at ${ctx.endpointBase} returned zero models supporting 'image_generation' or 'image_edit'. Run 'aerial login' or 'aerial probe' to verify Copilot image entitlement.`
-      );
-    }
-    if (!apiKey) {
-      fail(
-        3,
-        `Aerial proxy is healthy at ${ctx.aerialOrigin}, but no local API key was found in ${ctx.cfgDir}/api_key or $AERIAL_API_KEY. Run 'aerial key print' or set $AERIAL_API_KEY.`
-      );
-    }
-    const defaultGen = opts.model || (process.env.IMAGEGEN_MODEL || "").trim() || catalog.genModels[0] || "";
-    const defaultEdit = opts.model || (process.env.IMAGEGEN_MODEL || "").trim() || catalog.editModels[0] || "";
-    emitKv([
-      ["PROVIDER", "aerial"],
-      ["PROVIDER_STATUS", "READY"],
-      ["ENDPOINT_BASE", ctx.endpointBase],
-      ["AERIAL_CONFIG_DIR", ctx.cfgDir],
-      ["AUTH_PRESENT", "true"],
-      ["AVAILABLE_PROVIDERS", ctx.availableProviders.join(",")],
-      ["IMAGE_GENERATION_MODELS", catalog.genModels.join(",")],
-      ["IMAGE_EDIT_MODELS", catalog.editModels.join(",")],
-      ["DEFAULT_GENERATION_MODEL", defaultGen],
-      ["DEFAULT_EDIT_MODEL", defaultEdit],
-    ]);
-    return;
+    const key = resolveAerialApiKey(ctx.cfgDir, { allowCliFallback: true });
+    if (!key) fail(3, `No local Aerial API key found in ${ctx.cfgDir}/api_key or $AERIAL_API_KEY. Run 'aerial key print'.`);
+    return key;
   }
-
-  if (ctx.provider === "openai-compatible") {
-    const apiKey = resolveOpenAiApiKey();
-    const endpointUrl = parseHttpUrl(ctx.endpointBase);
-    const isOfficialOpenAi = endpointUrl.hostname.toLowerCase() === "api.openai.com";
-    if (isOfficialOpenAi && !apiKey) {
-      fail(3, "Missing API key for OpenAI provider. Set $OPENAI_API_KEY or $IMAGEGEN_API_KEY.");
-    }
-    const catalog = await fetchOpenAiCompatibleModels(ctx, apiKey);
-    const envModel = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
-    if (!envModel && !catalog.genModels.length) {
-      fail(3, "No image models found in the OpenAI-compatible catalog. Specify --model if the gateway omits it.");
-    }
-    const defaultGen = envModel || catalog.genModels[0] || "gpt-image-1";
-    const defaultEdit = envModel || catalog.editModels[0] || defaultGen;
-    const genList = catalog.genModels.length > 0 ? catalog.genModels : [defaultGen];
-    const editList = catalog.editModels.length > 0 ? catalog.editModels : [defaultEdit];
-
-    emitKv([
-      ["PROVIDER", "openai-compatible"],
-      ["PROVIDER_STATUS", "READY"],
-      ["ENDPOINT_BASE", ctx.endpointBase],
-      ["AUTH_PRESENT", apiKey ? "true" : "false"],
-      ["AVAILABLE_PROVIDERS", ctx.availableProviders.join(",")],
-      ["IMAGE_GENERATION_MODELS", genList.join(",")],
-      ["IMAGE_EDIT_MODELS", editList.join(",")],
-      ["DEFAULT_GENERATION_MODEL", defaultGen],
-      ["DEFAULT_EDIT_MODEL", defaultEdit],
-    ]);
-    return;
-  }
-
   if (ctx.provider === "gemini") {
-    const apiKey = resolveGeminiApiKey();
-    if (!apiKey) {
-      fail(3, "Missing API key for Gemini provider. Set $GEMINI_API_KEY, $GOOGLE_API_KEY, or $IMAGEGEN_API_KEY.");
-    }
-    const catalog = await fetchGeminiModels(ctx, apiKey);
-    const envModel = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
-    if (!envModel && !catalog.genModels.length) {
-      fail(3, "No image models found in the Gemini catalog. Verify model access or specify --model.");
-    }
-    const defaultGen = envModel || catalog.genModels[0] || "gemini-2.5-flash-image";
-    const defaultEdit = envModel || catalog.editModels[0] || "gemini-2.5-flash-image";
-    const genList = catalog.genModels.length > 0 ? catalog.genModels : [defaultGen];
-    const editList = catalog.editModels.length > 0 ? catalog.editModels : [defaultEdit];
-
-    emitKv([
-      ["PROVIDER", "gemini"],
-      ["PROVIDER_STATUS", "READY"],
-      ["ENDPOINT_BASE", ctx.endpointBase],
-      ["AUTH_PRESENT", "true"],
-      ["AVAILABLE_PROVIDERS", ctx.availableProviders.join(",")],
-      ["IMAGE_GENERATION_MODELS", genList.join(",")],
-      ["IMAGE_EDIT_MODELS", editList.join(",")],
-      ["DEFAULT_GENERATION_MODEL", defaultGen],
-      ["DEFAULT_EDIT_MODEL", defaultEdit],
-    ]);
+    const key = resolveGeminiApiKey();
+    if (!key) fail(3, "Missing API key for Gemini. Set $GEMINI_API_KEY, $GOOGLE_API_KEY or $IMAGEGEN_API_KEY.");
+    return key;
   }
+  const key = resolveOpenAiApiKey();
+  if (!key && parseHttpUrl(ctx.endpointBase).hostname.toLowerCase() === "api.openai.com") {
+    fail(3, "Missing API key for OpenAI. Set $OPENAI_API_KEY or $IMAGEGEN_API_KEY.");
+  }
+  return key;
 }
 
-async function resolveModelForOpenAiStyle(ctx, opts, apiKey, action) {
-  const explicitModel = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
-  if (ctx.provider === "aerial") {
-    const catalog = await fetchAerialModels(ctx, apiKey);
-    const routeModels = action === "edit" ? catalog.editModels : catalog.genModels;
-    const routeName = action === "edit" ? "image_edit" : "image_generation";
-    if (explicitModel) {
-      if (routeModels.length > 0 && !routeModels.includes(explicitModel)) {
-        fail(
-          3,
-          `Model '${explicitModel}' is not advertised for '${routeName}' on Aerial. Available models: ${routeModels.join(", ") || "none"}.`
-        );
-      }
-      return explicitModel;
-    }
-    if (routeModels.length === 0) {
-      fail(
-        3,
-        `Aerial catalog at ${ctx.endpointBase}/models has no models supporting '${routeName}'. Run 'aerial login' or check account entitlements.`
-      );
-    }
-    return routeModels[0];
-  }
+// Both preflight and the request must select from the same route. Only Aerial
+// requires explicit models to appear in its catalog. Gateways can omit models.
+async function imageModels(ctx, opts, apiKey) {
+  const aerial = ctx.provider === "aerial";
+  const gemini = ctx.provider === "gemini";
+  const preflight = opts.action === "preflight";
+  const raw = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
+  const explicit = gemini ? raw.replace(/^models\//, "") : raw;
+  const fallback = gemini ? "gemini-2.5-flash-image" : "gpt-image-1";
+  const options = { optional: !preflight };
+  let catalog;
+  if (aerial) catalog = await fetchAerialModels(ctx, apiKey);
+  else if (explicit && !preflight) catalog = { genModels: [], editModels: [] };
+  else if (gemini) catalog = await fetchGeminiModels(ctx, apiKey, options);
+  else catalog = await fetchOpenAiCompatibleModels(ctx, apiKey, options);
 
-  // openai-compatible
-  if (explicitModel) return explicitModel;
-  const catalog = await fetchOpenAiCompatibleModels(ctx, apiKey, { optional: true });
-  const routeModels = action === "edit" ? catalog.editModels : catalog.genModels;
-  return routeModels[0] || "gpt-image-1";
+  const { genModels, editModels } = catalog;
+  const empty = !genModels.length && !editModels.length;
+  if (aerial && explicit && !genModels.includes(explicit) && !editModels.includes(explicit)) {
+    fail(3, `Model '${explicit}' is not advertised for image generation or editing on Aerial.`);
+  }
+  if (empty && !explicit && (aerial || preflight)) {
+    fail(3, aerial
+      ? "Aerial has no image models. Run 'aerial login' or 'aerial probe' to check image entitlement."
+      : `No image models found in the ${ctx.provider} catalog. Verify access or specify --model.`);
+  }
+  // Keep the direct-request fallback only when no usable catalog is available.
+  // A generation-only listing is evidence that the edit route is unavailable.
+  if (!aerial && empty) {
+    const model = explicit || fallback;
+    genModels.push(model);
+    if (!generationOnly(ctx.provider, model)) editModels.push(model);
+  }
+  function select(models, edit) {
+    if (explicit) {
+      if (aerial && !models.includes(explicit)) return "";
+      if (edit && generationOnly(ctx.provider, explicit)) return "";
+      return explicit;
+    }
+    if (gemini && models.includes(fallback)) return fallback;
+    return models[0] || "";
+  }
+  return { genModels, editModels, generate: select(genModels, false), edit: select(editModels, true) };
+}
+
+async function runPreflight(ctx, opts) {
+  const apiKey = providerApiKey(ctx);
+  const models = await imageModels(ctx, opts, apiKey);
+  emitKv([
+    ["PROVIDER", ctx.provider],
+    ["PROVIDER_STATUS", "READY"],
+    ["ENDPOINT_BASE", ctx.endpointBase],
+    ...(ctx.provider === "aerial" ? [["AERIAL_CONFIG_DIR", ctx.cfgDir]] : []),
+    ["AUTH_PRESENT", apiKey ? "true" : "false"],
+    ["AVAILABLE_PROVIDERS", ctx.availableProviders.join(",")],
+    ["IMAGE_GENERATION_MODELS", models.genModels.join(",")],
+    ["IMAGE_EDIT_MODELS", models.editModels.join(",")],
+    ["DEFAULT_GENERATION_MODEL", models.generate],
+    ["DEFAULT_EDIT_MODEL", models.edit],
+  ]);
+}
+
+async function resolveActionModel(ctx, opts, apiKey) {
+  const models = await imageModels(ctx, opts, apiKey);
+  const selected = models[opts.action];
+  if (!selected) {
+    const explicit = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
+    if (ctx.provider !== "aerial" && explicit) {
+      fail(1, `Model '${explicit}' supports generation only. Choose an editing model.`);
+    }
+    const route = opts.action === "edit" ? "image_edit" : "image_generation";
+    fail(3, `No eligible model for '${route}' on ${ctx.provider}. Check the model selection and catalog access.`);
+  }
+  return selected;
 }
 
 async function executeOpenAiStyleAction(ctx, opts) {
@@ -1476,22 +1447,8 @@ async function executeOpenAiStyleAction(ctx, opts) {
   const prompt = resolvePrompt(opts);
   const loadedInputs = action === "edit" ? loadInputImagesAndMask(opts) : null;
 
-  const apiKey =
-    ctx.provider === "aerial"
-      ? resolveAerialApiKey(ctx.cfgDir, { allowCliFallback: true })
-      : resolveOpenAiApiKey();
-
-  if (ctx.provider === "aerial" && !apiKey) {
-    fail(3, `No local Aerial API key found in ${ctx.cfgDir}/api_key or $AERIAL_API_KEY. Run 'aerial key print'.`);
-  }
-  if (ctx.provider === "openai-compatible") {
-    const endpointUrl = parseHttpUrl(ctx.endpointBase);
-    if (endpointUrl.hostname.toLowerCase() === "api.openai.com" && !apiKey) {
-      fail(3, "Missing API key for OpenAI. Set $OPENAI_API_KEY or $IMAGEGEN_API_KEY.");
-    }
-  }
-
-  const model = await resolveModelForOpenAiStyle(ctx, opts, apiKey, action);
+  const apiKey = providerApiKey(ctx);
+  const model = await resolveActionModel(ctx, opts, apiKey);
   const params = validateAndNormalizeGenerationParams(opts, model);
   const targetPlan = precheckTargetPaths(opts, params.n, extFromFormat(params.outputFormat));
   const timeoutMs = opts.timeoutSeconds * 1000;
@@ -1665,21 +1622,13 @@ async function executeGeminiAction(ctx, opts) {
   const prompt = resolvePrompt(opts);
   const loadedInputs = action === "edit" ? loadInputImagesAndMask(opts) : null;
 
-  const apiKey = resolveGeminiApiKey();
-  if (!apiKey) {
-    fail(3, "Missing API key for Gemini provider. Set $GEMINI_API_KEY, $GOOGLE_API_KEY, or $IMAGEGEN_API_KEY.");
-  }
-
-  const rawModel = (opts.model || process.env.IMAGEGEN_MODEL || "gemini-2.5-flash-image").trim();
-  const model = rawModel.replace(/^models\//, "");
+  const apiKey = providerApiKey(ctx);
+  const model = await resolveActionModel(ctx, opts, apiKey);
   const params = validateAndNormalizeGenerationParams(opts, model);
   const targetPlan = precheckTargetPaths(opts, params.n, extFromFormat(params.outputFormat));
   const timeoutMs = opts.timeoutSeconds * 1000;
 
   const isImagenPredict = /^imagen-/i.test(model);
-  if (isImagenPredict && action === "edit") {
-    fail(1, `Model '${model}' uses Imagen ':predict' generation endpoint; for image editing on Gemini use 'gemini-2.5-flash-image' or 'gemini-3-pro-image-preview'.`);
-  }
 
   const buffers = [];
 

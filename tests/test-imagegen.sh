@@ -155,6 +155,18 @@ const server = http.createServer(async (req, res) => {
   const mode = readMode();
   const u = new URL(req.url, `http://${req.headers.host}`);
 
+  if (mode === "generation_only" && req.method === "GET" && u.pathname.endsWith("/models")) {
+    res.end(JSON.stringify({
+      data: [{ id: "dall-e-3", aerial: { routes: ["image_generation"] } }],
+      models: [{ name: "models/imagen-4.0-generate-001" }],
+    }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/v1beta/models/imagen-4.0-generate-001:predict") {
+    res.end(JSON.stringify({ predictions: [{ bytesBase64Encoded: pngB64 }] }));
+    return;
+  }
+
   if (req.method === "GET" && u.pathname.endsWith("/models") && mode.startsWith("catalog_")) {
     res.writeHead(mode === "catalog_down" ? 503 : 200, { "Content-Type": "application/json" });
     res.end(mode === "catalog_bad" ? "not JSON" : JSON.stringify({ data: [], models: [] }));
@@ -552,6 +564,26 @@ for provider in openai-compatible gemini; do
   done
 done
 printf 'normal\n' > "$STATE_DIR/mode.txt"
+
+echo generation_only > "$STATE_DIR/mode.txt"
+for provider in aerial openai-compatible gemini; do
+  opts=(--provider "$provider" --base-url "$MOCK_ORIGIN")
+  run_ig "IMAGEGEN_API_KEY=$SECRET_OPENAI_KEY" -- preflight "${opts[@]}"
+  assert_eq "$IG_CODE" "0" "$provider generation-only catalog" "$IG_ERR"
+  assert_eq "$(get_kv "$IG_OUT" DEFAULT_EDIT_MODEL)" "" "$provider has no edit default"
+  assert_eq "$(get_kv "$IG_OUT" IMAGE_EDIT_MODELS)" "" "$provider has no edit models"
+  run_ig "IMAGEGEN_API_KEY=$SECRET_OPENAI_KEY" "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
+    -- edit "${opts[@]}" --image "$IMG1_ARG" --prompt test
+  assert_eq "$IG_CODE" "3" "$provider has no edit route" "$IG_ERR"
+done
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- preflight --model unknown
+assert_eq "$IG_CODE" "3" "Aerial unknown model" "$IG_ERR"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- edit --image "$IMG1_ARG" --prompt test --model dall-e-3
+assert_eq "$IG_CODE" "3" "explicit model cannot enable a missing Aerial edit route" "$IG_ERR"
+run_ig "IMAGEGEN_API_KEY=$SECRET_GEMINI_KEY" "IMAGEGEN_OUT_DIR=$NODE_AUTO_OUT_DIR" \
+  -- generate --provider gemini --base-url "$MOCK_ORIGIN" --prompt test
+assert_eq "$IG_CODE" "0" "Gemini selects the catalog generation model" "$IG_ERR"
+assert_eq "$(get_kv "$IG_OUT" MODEL)" "imagen-4.0-generate-001" "Gemini predict model"
 
 # 6c. Auth 401 -> exit 3 & key scrubbed
 printf 'auth_401\n' > "$STATE_DIR/mode.txt"
