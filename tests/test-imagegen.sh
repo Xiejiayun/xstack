@@ -155,6 +155,12 @@ const server = http.createServer(async (req, res) => {
   const mode = readMode();
   const u = new URL(req.url, `http://${req.headers.host}`);
 
+  if (req.method === "GET" && u.pathname.endsWith("/models") && mode.startsWith("catalog_")) {
+    res.writeHead(mode === "catalog_down" ? 503 : 200, { "Content-Type": "application/json" });
+    res.end(mode === "catalog_bad" ? "not JSON" : JSON.stringify({ data: [], models: [] }));
+    return;
+  }
+
   if (req.method === "GET" && u.pathname === "/health") {
     if (mode === "port_conflict") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -485,6 +491,21 @@ assert_eq "$IG_CODE" "1" "transparent + jpeg rejected with exit 1"
 # 6b. Unreachable Aerial with no fallback keys -> exit 2
 run_ig "AERIAL_CONFIG_DIR=$NODE_CLOSED_CFG_DIR" -- preflight
 assert_eq "$IG_CODE" "2" "unreachable with no fallback keys exits with 2"
+
+for provider in openai-compatible gemini; do
+  run_ig "IMAGEGEN_API_KEY=$SECRET_OPENAI_KEY" -- preflight --provider "$provider" --base-url "http://127.0.0.1:$CLOSED_PORT"
+  assert_eq "$IG_CODE" "2" "$provider unreachable" "$IG_ERR"
+  assert_not_contains "$IG_OUT" "READY" "no false readiness"
+  for mode in catalog_down catalog_bad catalog_empty; do
+    echo "$mode" > "$STATE_DIR/mode.txt"
+    run_ig "IMAGEGEN_API_KEY=$SECRET_OPENAI_KEY" -- preflight --provider "$provider" --base-url "$MOCK_ORIGIN"
+    expected=5
+    if [[ "$mode" == catalog_empty ]]; then expected=3; fi
+    assert_eq "$IG_CODE" "$expected" "$provider $mode" "$IG_ERR"
+    assert_not_contains "$IG_OUT" "READY" "catalog check failed"
+  done
+done
+printf 'normal\n' > "$STATE_DIR/mode.txt"
 
 # 6c. Auth 401 -> exit 3 & key scrubbed
 printf 'auth_401\n' > "$STATE_DIR/mode.txt"

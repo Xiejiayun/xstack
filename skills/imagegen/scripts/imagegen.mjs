@@ -834,82 +834,77 @@ async function fetchAerialModels(ctx, apiKey) {
   return { genModels, editModels, allModels: list.map((m) => m?.id).filter(Boolean) };
 }
 
-async function fetchOpenAiCompatibleModels(ctx, apiKey) {
+// Only discovery during a generation request may fall back to a default model.
+// A readiness check must have a valid response from the configured endpoint.
+async function fetchModelList(ctx, apiKey, { optional = false } = {}) {
+  const gemini = ctx.provider === "gemini";
   const headers = { Accept: "application/json" };
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-  }
-  const url = `${ctx.endpointBase}/models`;
+  if (gemini) headers["x-goog-api-key"] = apiKey;
+  else if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  let res;
   try {
-    const res = await sendHttpRequest(url, { method: "GET", headers, timeoutMs: 6000 });
-    if (res.status === 401 || res.status === 403) {
-      return { reachable: true, authFailed: true, status: res.status, bodyText: res.text(), genModels: [], editModels: [] };
-    }
-    if (res.status !== 200) {
-      return { reachable: false, authFailed: false, genModels: [], editModels: [] };
-    }
-    const payload = res.json();
-    const list = Array.isArray(payload?.data) ? payload.data : [];
-    const genModels = [];
-    const editModels = [];
-    const imageIdPattern = /(gpt-image|dall-e|flux|imagen|sdxl|stable-diffusion|ideogram|recraft|playground|seedream|wanx|kolors|qwen-image|image)/i;
-    for (const m of list) {
-      if (!m || typeof m.id !== "string") continue;
-      const id = m.id;
-      if (/embed|audio|whisper|tts|moderation|realtime|transcribe/i.test(id)) continue;
-      const routes = Array.isArray(m?.aerial?.routes) ? m.aerial.routes : [];
-      const modality = String(m?.architecture?.modality || m?.capabilities?.type || "").toLowerCase();
-      if (routes.includes("image_generation") || modality.includes("image") || imageIdPattern.test(id)) {
-        genModels.push(id);
-        if (!/dall-e-3/i.test(id)) {
-          editModels.push(id);
-        }
+    res = await sendHttpRequest(`${ctx.endpointBase}/models`, { headers, timeoutMs: 6000 });
+  } catch (err) {
+    if (optional) return [];
+    const code = ["ENOTFOUND", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH"].includes(err.code) ? 2 : 5;
+    fail(code, `Could not reach the ${ctx.provider} model catalog: ${err.message}`);
+  }
+  if (res.status !== 200) {
+    if (optional && res.status !== 401 && res.status !== 403) return [];
+    const classified = classifyUpstreamHttpError(res.status, res.text(), ctx.provider);
+    fail(classified.exitCode, classified.message);
+  }
+
+  let payload;
+  try {
+    payload = res.json();
+  } catch {
+    if (optional) return [];
+    fail(5, `Invalid JSON in the ${ctx.provider} model catalog.`);
+  }
+  const list = gemini ? payload?.models : payload?.data;
+  if (Array.isArray(list)) return list;
+  if (optional) return [];
+  fail(5, `Missing model list in the ${ctx.provider} catalog response.`);
+}
+
+async function fetchOpenAiCompatibleModels(ctx, apiKey, options) {
+  const list = await fetchModelList(ctx, apiKey, options);
+  const genModels = [];
+  const editModels = [];
+  const imageIdPattern = /(gpt-image|dall-e|flux|imagen|sdxl|stable-diffusion|ideogram|recraft|playground|seedream|wanx|kolors|qwen-image|image)/i;
+  for (const m of list) {
+    if (!m || typeof m.id !== "string") continue;
+    const id = m.id;
+    if (/embed|audio|whisper|tts|moderation|realtime|transcribe/i.test(id)) continue;
+    const routes = Array.isArray(m?.aerial?.routes) ? m.aerial.routes : [];
+    const modality = String(m?.architecture?.modality || m?.capabilities?.type || "").toLowerCase();
+    if (routes.includes("image_generation") || modality.includes("image") || imageIdPattern.test(id)) {
+      genModels.push(id);
+      if (!/dall-e-3/i.test(id)) {
+        editModels.push(id);
       }
     }
-    return { reachable: true, authFailed: false, genModels, editModels };
-  } catch {
-    return { reachable: false, authFailed: false, genModels: [], editModels: [] };
   }
+  return { genModels, editModels };
 }
 
 async function fetchGeminiModels(ctx, apiKey) {
-  if (!apiKey) {
-    return { reachable: false, authFailed: false, genModels: [], editModels: [] };
-  }
-  const url = `${ctx.endpointBase}/models`;
-  try {
-    const res = await sendHttpRequest(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      timeoutMs: 6000,
-    });
-    if (res.status === 401 || res.status === 403) {
-      return { reachable: true, authFailed: true, status: res.status, bodyText: res.text(), genModels: [], editModels: [] };
-    }
-    if (res.status !== 200) {
-      return { reachable: false, authFailed: false, genModels: [], editModels: [] };
-    }
-    const payload = res.json();
-    const models = Array.isArray(payload?.models) ? payload.models : [];
-    const genModels = [];
-    const editModels = [];
-    for (const m of models) {
-      const rawName = typeof m?.name === "string" ? m.name.replace(/^models\//, "") : "";
-      if (!rawName) continue;
-      if (/(image|imagen)/i.test(rawName)) {
-        genModels.push(rawName);
-        if (!/^imagen-/i.test(rawName)) {
-          editModels.push(rawName);
-        }
+  const models = await fetchModelList(ctx, apiKey);
+  const genModels = [];
+  const editModels = [];
+  for (const m of models) {
+    const rawName = typeof m?.name === "string" ? m.name.replace(/^models\//, "") : "";
+    if (!rawName) continue;
+    if (/(image|imagen)/i.test(rawName)) {
+      genModels.push(rawName);
+      if (!/^imagen-/i.test(rawName)) {
+        editModels.push(rawName);
       }
     }
-    return { reachable: true, authFailed: false, genModels, editModels };
-  } catch {
-    return { reachable: false, authFailed: false, genModels: [], editModels: [] };
   }
+  return { genModels, editModels };
 }
 
 function detectImageFormat(buf) {
@@ -1376,11 +1371,10 @@ async function runPreflight(ctx, opts) {
       fail(3, "Missing API key for OpenAI provider. Set $OPENAI_API_KEY or $IMAGEGEN_API_KEY.");
     }
     const catalog = await fetchOpenAiCompatibleModels(ctx, apiKey);
-    if (catalog.authFailed) {
-      const classified = classifyUpstreamHttpError(catalog.status, catalog.bodyText, "openai-compatible");
-      fail(classified.exitCode, classified.message);
-    }
     const envModel = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
+    if (!envModel && !catalog.genModels.length) {
+      fail(3, "No image models found in the OpenAI-compatible catalog. Specify --model if the gateway omits it.");
+    }
     const defaultGen = envModel || catalog.genModels[0] || "gpt-image-1";
     const defaultEdit = envModel || catalog.editModels[0] || defaultGen;
     const genList = catalog.genModels.length > 0 ? catalog.genModels : [defaultGen];
@@ -1406,11 +1400,10 @@ async function runPreflight(ctx, opts) {
       fail(3, "Missing API key for Gemini provider. Set $GEMINI_API_KEY, $GOOGLE_API_KEY, or $IMAGEGEN_API_KEY.");
     }
     const catalog = await fetchGeminiModels(ctx, apiKey);
-    if (catalog.authFailed) {
-      const classified = classifyUpstreamHttpError(catalog.status, catalog.bodyText, "gemini");
-      fail(classified.exitCode, classified.message);
-    }
     const envModel = (opts.model || process.env.IMAGEGEN_MODEL || "").trim();
+    if (!envModel && !catalog.genModels.length) {
+      fail(3, "No image models found in the Gemini catalog. Verify model access or specify --model.");
+    }
     const defaultGen = envModel || catalog.genModels[0] || "gemini-2.5-flash-image";
     const defaultEdit = envModel || catalog.editModels[0] || "gemini-2.5-flash-image";
     const genList = catalog.genModels.length > 0 ? catalog.genModels : [defaultGen];
@@ -1456,11 +1449,7 @@ async function resolveModelForOpenAiStyle(ctx, opts, apiKey, action) {
 
   // openai-compatible
   if (explicitModel) return explicitModel;
-  const catalog = await fetchOpenAiCompatibleModels(ctx, apiKey);
-  if (catalog.authFailed) {
-    const classified = classifyUpstreamHttpError(catalog.status, catalog.bodyText, "openai-compatible");
-    fail(classified.exitCode, classified.message);
-  }
+  const catalog = await fetchOpenAiCompatibleModels(ctx, apiKey, { optional: true });
   const routeModels = action === "edit" ? catalog.editModels : catalog.genModels;
   return routeModels[0] || "gpt-image-1";
 }
