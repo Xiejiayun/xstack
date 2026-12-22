@@ -271,6 +271,12 @@ function parseCliArgs(argv) {
   if (!VALID_ACTIONS.has(opts.action)) {
     fail(1, `Invalid subcommand '${opts.action}'. Expected one of: preflight, generate, edit.`);
   }
+  if (opts.action !== "edit" && (opts.images.length || opts.mask)) {
+    fail(1, "--image and --mask require the 'edit' subcommand. Use edit --image <path> --prompt <text>.");
+  }
+  if (opts.action === "edit" && !opts.images.length) {
+    fail(1, "Subcommand 'edit' requires at least one input image via --image <path>.");
+  }
   return opts;
 }
 
@@ -1077,10 +1083,6 @@ function validateAndNormalizeGenerationParams(opts, modelId) {
 }
 
 function loadInputImagesAndMask(opts) {
-  if (!opts.images || opts.images.length === 0) {
-    fail(1, "Subcommand 'edit' requires at least one input image via --image <path>.");
-  }
-
   // Support comma/semicolon-separated paths only when the literal path doesn't exist
   const expandedPaths = [];
   for (const rawItem of opts.images) {
@@ -1088,6 +1090,7 @@ function loadInputImagesAndMask(opts) {
       expandedPaths.push(rawItem);
     } else if (rawItem.includes(",") || rawItem.includes(";")) {
       const parts = rawItem.split(/[;,]/).map((s) => s.trim()).filter(Boolean);
+      if (!parts.length) fail(1, "Expected at least one path in --image.");
       expandedPaths.push(...parts);
     } else {
       expandedPaths.push(rawItem);

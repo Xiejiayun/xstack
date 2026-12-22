@@ -539,6 +539,17 @@ closedProbe.listen(0, "127.0.0.1", () => {
     $lastEdit2 = Get-Content -LiteralPath (Join-Path $stateDir 'last_edit.json') -Raw | ConvertFrom-Json
     Assert-Eq "$($lastEdit2.singleFieldCount)" "2" "fallback sent 2 repeated 'image' fields"
 
+    $offline = @{ AERIAL_BASE_URL = $closedOrigin }
+    $ignored = Run-Ig $offline @('generate', '-Image', $img1Path, '-Prompt', 'Use this reference')
+    Assert-Eq "$($ignored.ExitCode)" '1' 'generate rejects ignored reference'
+    Assert-Match $ignored.Stderr 'edit' 'explain how to use reference images'
+    $ignoredMask = Run-Ig $offline @('generate', '-Mask', $maskPath, '-Prompt', 'Use this mask')
+    Assert-Eq "$($ignoredMask.ExitCode)" '1' 'generate rejects ignored mask'
+    $missing = Run-Ig $offline @('edit', '-Prompt', 'No input')
+    Assert-Eq "$($missing.ExitCode)" '1' 'edit needs an input'
+    $emptyList = Run-Ig $aerialEnv @('edit', '-Image', ',,', '-Prompt', 'No paths')
+    Assert-Eq "$($emptyList.ExitCode)" '1' 'empty path list rejected'
+
     # -------------------------------------------------------------------------
     # Test 4: OpenAI-compatible provider (auto fallback when Aerial closed: b64_json & url download)
     # -------------------------------------------------------------------------
