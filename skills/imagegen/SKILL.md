@@ -63,7 +63,7 @@ Subcommands (`IG` = script invocation above; `stdout` emits deterministic `KEY=V
 - `2`: No provider reachable/configured or local Aerial port conflict.
 - `3`: Authentication, `login_required`, or model catalog entitlement error.
 - `4`: Content-policy / safety / moderation block (do **not** blind-retry; revise prompt or input image).
-- `5`: Upstream `429`, `5xx`, network timeout, or corrupt/non-image response bytes.
+- `5`: Upstream `429`, `5xx`, network timeout, corrupt response bytes, or an image format that conflicts with the destination extension. The script validates the entire response batch before writing any image.
 
 ---
 

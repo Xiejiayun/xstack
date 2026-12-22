@@ -1186,11 +1186,13 @@ function precheckTargetPaths(opts, count, defaultExt) {
     }
   }
 
-  if (!opts.force) {
-    for (const t of targets) {
-      if (fs.existsSync(t)) {
-        fail(1, `Output file already exists: ${t} (pass -Force / --force to overwrite).`);
-      }
+  for (const target of targets) {
+    if (!fs.existsSync(target)) continue;
+    if (!fs.statSync(target).isFile()) {
+      fail(1, `Output target is not a regular file: ${target}`);
+    }
+    if (!opts.force) {
+      fail(1, `Output file already exists: ${target} (pass -Force / --force to overwrite).`);
     }
   }
 
@@ -1203,18 +1205,25 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
   }
   const writtenPaths = [];
   let totalBytes = 0;
-  let detectedFormats = new Set();
+  // Validate the whole batch before touching any destination, including forced replacements.
+  const formats = buffers.map((buf, i) => {
+    const fmt = detectImageFormat(buf);
+    if (!fmt) {
+      fail(5, `Upstream response item #${i + 1} failed image magic-byte verification (not a valid PNG, WebP, or JPEG).`);
+    }
+    const expected = inferFormatFromOutPath(targetPlan.targets?.[i]);
+    if (expected && expected !== fmt) {
+      fail(5, `Upstream response item #${i + 1} is ${fmt}, but the destination requires ${expected}. No files written.`);
+    }
+    return fmt;
+  });
 
   const ts = formatTimestamp();
   const rand4 = crypto.randomBytes(2).toString("hex");
 
   for (let i = 0; i < buffers.length; i += 1) {
     const buf = buffers[i];
-    const fmt = detectImageFormat(buf);
-    if (!fmt) {
-      fail(5, `Upstream response item #${i + 1} failed image magic-byte verification (not a valid PNG, WebP, or JPEG).`);
-    }
-    detectedFormats.add(fmt);
+    const fmt = formats[i];
 
     let destPath;
     if (targetPlan.mode === "dir") {
@@ -1224,7 +1233,7 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
       destPath = path.join(targetPlan.dir, `imagegen-${ts}-${rand4}${suffix}.${ext}`);
       // Ensure uniqueness in temp/auto-dir mode even within same millisecond
       let attempt = 0;
-      while (!force && fs.existsSync(destPath)) {
+      while (fs.existsSync(destPath)) {
         attempt += 1;
         const extraRand = crypto.randomBytes(2).toString("hex");
         destPath = path.join(targetPlan.dir, `imagegen-${ts}-${extraRand}${suffix}.${ext}`);
@@ -1236,7 +1245,8 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
     }
 
     try {
-      await fsp.writeFile(destPath, buf, { flag: force ? "w" : "wx" });
+      const replace = force && targetPlan.mode === "explicit";
+      await fsp.writeFile(destPath, buf, { flag: replace ? "w" : "wx" });
     } catch (err) {
       if (err && err.code === "EEXIST") {
         fail(1, `Output file already exists: ${destPath} (pass -Force / --force to overwrite).`);
@@ -1248,8 +1258,7 @@ async function writeVerifiedImages(buffers, targetPlan, force) {
     totalBytes += buf.length;
   }
 
-  const primaryFormat = [...detectedFormats][0] || "png";
-  return { writtenPaths, totalBytes, primaryFormat };
+  return { writtenPaths, totalBytes, primaryFormat: formats[0] };
 }
 
 async function decodeOpenAiImageItem(item, sourceBaseUrl, timeoutMs) {

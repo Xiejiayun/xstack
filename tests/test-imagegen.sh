@@ -221,6 +221,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (mode === "bad_batch") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ b64_json: pngB64 }, { b64_json: "YmFk" }] }));
+      return;
+    }
+
     if (mode === "corrupt_bytes") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
@@ -501,5 +507,15 @@ printf 'corrupt_bytes\n' > "$STATE_DIR/mode.txt"
 run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Corrupt"
 assert_eq "$IG_CODE" "5" "Corrupt non-image bytes rejected with exit 5"
 printf 'normal\n' > "$STATE_DIR/mode.txt"
+
+printf 'bad_batch\n' > "$STATE_DIR/mode.txt"
+printf 'original' > "$TEMP_BASE/batch-1.png"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Batch" --n 2 --out "$NODE_TEMP_BASE/batch.png" --force
+assert_eq "$IG_CODE" "5" "reject corrupt second result"
+assert_eq "$(cat "$TEMP_BASE/batch-1.png")" "original" "first destination preserved"
+printf 'normal\n' > "$STATE_DIR/mode.txt"
+run_ig "AERIAL_CONFIG_DIR=$NODE_AERIAL_CFG_DIR" -- generate --prompt "Wrong format" --out "$NODE_TEMP_BASE/result.jpg"
+assert_eq "$IG_CODE" "5" "reject PNG at JPEG path"
+[[ ! -e "$TEMP_BASE/result.jpg" ]] || { echo "Incorrect format saved" >&2; exit 1; }
 
 echo "ALL Bash imagegen tests passed!"
